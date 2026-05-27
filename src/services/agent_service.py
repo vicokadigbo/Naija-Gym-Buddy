@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+from dataclasses import asdict
+from uuid import UUID
+
+from src.core.config import Settings
+from src.dataclasses.agent import AgentFinalResponse
+from src.dataclasses.customer import CustomerContext
+from src.db.repository import SupabaseRepository
+from src.services.customer_service import CustomerService
+from src.services.llm_service import LLMService
+from src.services.memory_service import MemoryService
+from src.services.tool_router import ToolRouter
+from src.tools.calorie_estimation_tool import CalorieEstimationTool
+from src.tools.diet_suggestion_tool import DietSuggestionTool
+from src.tools.workout_rest_tool import WorkoutRestTool
+
+
+class AgentService:
+    def __init__(self, repository: SupabaseRepository, settings: Settings) -> None:
+        self.repository = repository
+        self.settings = settings
+        self.customer_service = CustomerService(repository)
+        self.memory_service = MemoryService(repository)
+        self.router = ToolRouter()
+        self.llm_service = LLMService(settings)
+        self.calorie_tool = CalorieEstimationTool(repository)
+        self.diet_tool = DietSuggestionTool(repository)
+        self.workout_tool = WorkoutRestTool(repository)
+
+    async def chat(self, customer_id: UUID | None, message: str) -> AgentFinalResponse:
+        customer = await self.customer_service.get_or_create_customer(customer_id)
+        memory, recent_chats = await self.memory_service.load_context(customer.customer_id)
+        resolved_message = self._resolve_follow_up_meal(message, recent_chats)
+        decision = self.router.decide(resolved_message)
+
+        await self.repository.save_chat_message(customer.customer_id, "user", message, decision.intent)
+
+        if decision.needs_more_info:
+            reply = decision.follow_up_question or "Can you share a little more detail?"
+            await self.repository.save_chat_message(customer.customer_id, "assistant", reply, decision.intent)
+            await self.memory_service.remember_user_message(customer.customer_id, message, decision.intent)
+            return AgentFinalResponse(
+                customer_id=customer.customer_id,
+                reply=reply,
+                intent=decision.intent,
+                tool_used=None,
+                needs_more_info=True,
+                missing_fields=decision.missing_fields or [],
+            )
+
+        if decision.intent == "profile_update":
+            return await self._handle_profile_update(customer, message)
+        if decision.tool_name == "calorie_estimation_tool":
+            response = await self._handle_calorie_estimation(customer.customer_id, resolved_message)
+        elif decision.tool_name == "diet_suggestion_tool":
+            response = await self._handle_diet_suggestion(customer, message, memory)
+        elif decision.tool_name == "workout_rest_tool":
+            response = await self._handle_workout(customer, message)
+        else:
+            response = await self._handle_general_chat(customer.customer_id, message, memory)
+
+        await self.repository.save_chat_message(customer.customer_id, "assistant", response.reply, response.intent)
+        await self.memory_service.remember_user_message(customer.customer_id, message, response.intent)
+        return response
+
+    async def _handle_profile_update(self, customer: CustomerContext, message: str) -> AgentFinalResponse:
+        updates = await self.customer_service.update_profile_from_message(customer, message)
+        if updates:
+            labels = ", ".join(key.replace("_", " ") for key in updates)
+            reply = f"Got it. I have updated your profile for: {labels}."
+        else:
+            reply = "I can update your profile. Tell me your goal, workout days, experience level, diet preference, or workout location."
+        await self.repository.save_chat_message(customer.customer_id, "assistant", reply, "profile_update")
+        await self.memory_service.remember_user_message(customer.customer_id, message, "profile_update")
+        return AgentFinalResponse(
+            customer_id=customer.customer_id,
+            reply=reply,
+            intent="profile_update",
+            tool_used=None,
+            needs_more_info=False,
+            missing_fields=[],
+        )
+
+    async def _handle_calorie_estimation(self, customer_id: UUID, message: str) -> AgentFinalResponse:
+        result = await self.calorie_tool.run(customer_id, message)
+        breakdown = "\n".join(
+            f"- {item.quantity} {item.name}: about {round(item.estimated_calories or 0)} calories"
+            for item in result.items
+        )
+        reply = (
+            f"Estimated total is about {round(result.total_calories_estimate)} calories.\n\n"
+            f"Breakdown:\n{breakdown}\n\n"
+            f"Macros: about {result.protein_g}g protein, {result.carbs_g}g carbs, and {result.fat_g}g fat.\n"
+            f"This is a {result.confidence}-confidence estimate. {result.notes}"
+        )
+        return AgentFinalResponse(
+            customer_id=customer_id,
+            reply=reply,
+            intent="calorie_estimation",
+            tool_used=self.calorie_tool.name,
+            needs_more_info=False,
+            missing_fields=[],
+        )
+
+    async def _handle_diet_suggestion(
+        self,
+        customer: CustomerContext,
+        message: str,
+        memory: list[dict],
+    ) -> AgentFinalResponse:
+        food_logs = await self.repository.get_food_logs(customer.customer_id)
+        result = await self.diet_tool.run(customer.customer_id, customer, message, memory, food_logs)
+        meals = "\n".join(f"- {meal}" for meal in result["suggestion"]["suggested_meals"])
+        reply = (
+            "Here are practical Nigerian-friendly options:\n"
+            f"{meals}\n\n"
+            f"Why: {result['reasoning_summary']} Keep it balanced and avoid extreme restriction."
+        )
+        return AgentFinalResponse(
+            customer_id=customer.customer_id,
+            reply=reply,
+            intent="diet_suggestion",
+            tool_used=self.diet_tool.name,
+            needs_more_info=False,
+            missing_fields=[],
+        )
+
+    async def _handle_workout(self, customer: CustomerContext, message: str) -> AgentFinalResponse:
+        workout_history = await self.repository.get_workout_logs(customer.customer_id)
+        result = await self.workout_tool.run(customer.customer_id, customer, message, workout_history)
+        exercises = "\n".join(
+            f"- {exercise.name}: {exercise.sets or ''} sets {exercise.reps or ''}".strip()
+            for exercise in result.exercises or []
+        )
+        reply = f"{result.summary}\n\n{exercises}" if exercises else result.summary
+        return AgentFinalResponse(
+            customer_id=customer.customer_id,
+            reply=reply,
+            intent="workout_rest_suggestion",
+            tool_used=self.workout_tool.name,
+            needs_more_info=False,
+            missing_fields=[],
+        )
+
+    async def _handle_general_chat(
+        self,
+        customer_id: UUID,
+        message: str,
+        memory: list[dict],
+    ) -> AgentFinalResponse:
+        context = self.memory_service.format_context(memory)
+        try:
+            reply = await self.llm_service.generate_reply(message, context)
+        except RuntimeError:
+            reply = "I can help with Nigerian meal calories, diet suggestions, and workout or rest planning. What would you like to work on?"
+        return AgentFinalResponse(
+            customer_id=customer_id,
+            reply=reply,
+            intent="general_chat",
+            tool_used=None,
+            needs_more_info=False,
+            missing_fields=[],
+        )
+
+    @staticmethod
+    def _resolve_follow_up_meal(message: str, recent_chats: list[dict]) -> str:
+        lowered = message.lower()
+        has_quantity = any(token in lowered for token in ("wrap", "cup", "bowl", "piece", "plate", "serving")) or any(
+            digit in lowered for digit in ("1", "2", "3", "4", "5")
+        )
+        has_known_food = any(food in lowered for food in ("eba", "egusi", "rice", "beans", "yam", "plantain", "akara", "suya"))
+        if not has_quantity or has_known_food:
+            return message
+
+        for chat in reversed(recent_chats):
+            if chat.get("role") == "user" and chat.get("intent") == "calorie_estimation":
+                previous = str(chat.get("content") or "")
+                if previous:
+                    return f"{previous}. Follow-up details: {message}"
+        return message
+
+
+def final_response_to_dict(response: AgentFinalResponse) -> dict:
+    return asdict(response)
