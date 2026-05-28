@@ -32,11 +32,16 @@ class LLMService:
             logger.warning("Hugging Face request timed out.")
             raise RuntimeError("The language model timed out. Please try again.") from exc
         except httpx.HTTPStatusError as exc:
-            logger.warning("Hugging Face returned status %s.", exc.response.status_code)
-            raise RuntimeError("The language model service is unavailable right now.") from exc
+            detail = _short_response_text(exc.response)
+            logger.warning(
+                "Hugging Face returned status %s: %s",
+                exc.response.status_code,
+                detail,
+            )
+            raise RuntimeError(f"The language model service returned {exc.response.status_code}: {detail}") from exc
         except httpx.HTTPError as exc:
-            logger.warning("Hugging Face request failed.")
-            raise RuntimeError("The language model request failed.") from exc
+            logger.warning("Hugging Face request failed: %s", exc)
+            raise RuntimeError(f"The language model request failed: {exc}") from exc
 
         return self._parse_response(response.json())
 
@@ -60,3 +65,10 @@ class LLMService:
             if isinstance(error, str):
                 raise RuntimeError(f"The language model returned an error: {error}")
         raise RuntimeError("The language model returned an unexpected response.")
+
+
+def _short_response_text(response: httpx.Response) -> str:
+    text = response.text.strip()
+    if not text:
+        return "empty response"
+    return text[:300]
