@@ -22,8 +22,8 @@ class AgentService:
         self.settings = settings
         self.customer_service = CustomerService(repository)
         self.memory_service = MemoryService(repository)
-        self.router = ToolRouter()
         self.llm_service = LLMService(settings)
+        self.router = ToolRouter(self.llm_service)
         self.calorie_tool = CalorieEstimationTool(repository)
         self.diet_tool = DietSuggestionTool(repository)
         self.workout_tool = WorkoutRestTool(repository)
@@ -32,7 +32,8 @@ class AgentService:
         customer = await self.customer_service.get_or_create_customer(customer_id)
         memory, recent_chats = await self.memory_service.load_context(customer.customer_id)
         resolved_message = self._resolve_follow_up_meal(message, recent_chats)
-        decision = self.router.decide(resolved_message)
+        context = self.memory_service.format_context(memory)
+        decision = await self.router.adecide(resolved_message, context)
 
         await self.repository.save_chat_message(customer.customer_id, "user", message, decision.intent)
 

@@ -1,4 +1,17 @@
+import asyncio
+
 from src.services.tool_router import ToolRouter
+
+
+class FakeLLMService:
+    async def generate_router_decision(self, user_message: str, context: str = "") -> str:
+        return (
+            '{"intent":"workout_rest_suggestion","needs_more_info":false,'
+            '"missing_fields":[],"follow_up_question":null,'
+            '"tool_name":"workout_rest_tool","tool_input":{"request_text":"'
+            + user_message
+            + '"}}'
+        )
 
 
 def test_calorie_message_with_missing_portions_needs_more_info() -> None:
@@ -19,3 +32,11 @@ def test_complete_calorie_message_routes_to_calorie_tool() -> None:
     assert decision.needs_more_info is False
     assert decision.tool_name == "calorie_estimation_tool"
     assert decision.missing_fields == []
+
+
+def test_async_router_uses_llm_decision() -> None:
+    decision = asyncio.run(ToolRouter(FakeLLMService()).adecide("Should I train today?"))
+
+    assert decision.intent == "workout_rest_suggestion"
+    assert decision.needs_more_info is False
+    assert decision.tool_name == "workout_rest_tool"
