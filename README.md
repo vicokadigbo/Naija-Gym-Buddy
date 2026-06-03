@@ -25,6 +25,18 @@ Swagger docs will be available at:
 http://127.0.0.1:8000/docs
 ```
 
+6. Start the Streamlit chat UI in a second terminal.
+
+```bash
+poetry run streamlit run streamlit_app.py
+```
+
+The chat UI will be available at:
+
+```text
+http://localhost:8501
+```
+
 ## Environment
 
 ```env
