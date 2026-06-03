@@ -33,9 +33,31 @@ CALORIE_WORDS = (
 DIET_WORDS = ("diet", "eat", "dinner", "breakfast", "lunch", "meal plan", "suggest food", "what should i eat")
 WORKOUT_WORDS = ("workout", "train", "training", "exercise", "rest", "sore", "soreness", "gym", "leg day", "push day")
 PROFILE_WORDS = ("my goal", "i can train", "i prefer", "beginner", "intermediate", "advanced", "days a week")
+RECALL_WORDS = (
+    "did i say",
+    "did i tell",
+    "what did i say",
+    "what did i tell",
+    "how many",
+    "how much",
+    "remember",
+    "earlier",
+    "before",
+    "today",
+)
 FORM_CHECK_WORDS = (
+    "avoid",
+    "avoid this",
+    "feel",
+    "feeling",
+    "felt",
     "form",
+    "lower back",
+    "pain",
+    "pinch",
+    "strain",
     "technique",
+    "troubleshoot",
     "posture",
     "right",
     "correct",
@@ -46,6 +68,19 @@ FORM_CHECK_WORDS = (
     "sit upright",
     "chin level",
     "attachment",
+)
+EXERCISE_TROUBLESHOOTING_WORDS = (
+    "avoid",
+    "fix",
+    "wrong",
+    "feel",
+    "feeling",
+    "felt",
+    "hurts",
+    "pain",
+    "pinch",
+    "strain",
+    "lower back",
 )
 PORTION_WORDS = (
     "wrap",
@@ -144,13 +179,22 @@ class ToolRouter:
         intent = payload.get("intent")
         if not isinstance(intent, str) or intent not in VALID_INTENTS:
             intent = "general_chat"
-        if intent == "workout_rest_suggestion" and _is_exercise_form_question(message):
+        guarded_to_general_chat = False
+        if intent == "calorie_estimation" and _is_recall_question(message):
             intent = "general_chat"
+            guarded_to_general_chat = True
+        if intent == "workout_rest_suggestion" and _is_exercise_troubleshooting_question(message):
+            intent = "general_chat"
+            guarded_to_general_chat = True
 
         needs_more_info = bool(payload.get("needs_more_info"))
         missing_fields = _string_list(payload.get("missing_fields"))
         follow_up_question = payload.get("follow_up_question")
         if not isinstance(follow_up_question, str) or not follow_up_question.strip():
+            follow_up_question = None
+        if guarded_to_general_chat:
+            needs_more_info = False
+            missing_fields = []
             follow_up_question = None
 
         if intent == "calorie_estimation":
@@ -187,7 +231,9 @@ class ToolRouter:
     def _classify(message: str) -> str:
         if any(word in message for word in PROFILE_WORDS):
             return "profile_update"
-        if _is_exercise_form_question(message):
+        if _is_recall_question(message):
+            return "general_chat"
+        if _is_exercise_troubleshooting_question(message):
             return "general_chat"
         if any(word in message for word in CALORIE_WORDS):
             if "what should i eat" not in message:
@@ -255,10 +301,34 @@ def _string_list(value: object) -> list[str]:
     return [item for item in value if isinstance(item, str) and item.strip()]
 
 
-def _is_exercise_form_question(message: str) -> bool:
+def _is_recall_question(message: str) -> bool:
+    lowered = message.lower()
+    has_recall_language = any(word in lowered for word in RECALL_WORDS)
+    has_question_shape = "?" in lowered or any(phrase in lowered for phrase in ("did i", "what did", "how many", "how much"))
+    asks_about_past_statement = any(
+        phrase in lowered
+        for phrase in (
+            "did i say",
+            "did i tell",
+            "i say i had",
+            "i said i had",
+            "i had today",
+            "i had earlier",
+            "i told you",
+            "earlier",
+            "before",
+        )
+    )
+    return has_recall_language and has_question_shape and asks_about_past_statement
+
+
+def _is_exercise_troubleshooting_question(message: str) -> bool:
     lowered = message.lower()
     has_form_language = any(word in lowered for word in FORM_CHECK_WORDS)
-    has_question_shape = "?" in lowered or any(phrase in lowered for phrase in ("is that", "is this", "am i", "should i"))
+    has_troubleshooting_language = any(word in lowered for word in EXERCISE_TROUBLESHOOTING_WORDS)
+    has_question_shape = "?" in lowered or any(
+        phrase in lowered for phrase in ("is that", "is this", "am i", "should i", "how do i", "how can i")
+    )
     has_workout_context = any(
         word in lowered
         for word in (
@@ -271,12 +341,19 @@ def _is_exercise_form_question(message: str) -> bool:
             "deadlift",
             "press",
             "curl",
+            "rdl",
+            "rdls",
+            "romanian deadlift",
+            "hinge",
+            "hamstring",
+            "glute",
             "attachment",
             "chest",
             "chin",
             "shoulder",
             "elbow",
             "back",
+            "lower back",
         )
     )
-    return has_form_language and (has_question_shape or has_workout_context)
+    return has_workout_context and (has_question_shape or has_form_language or has_troubleshooting_language)

@@ -5,6 +5,7 @@ Available workflows:
 
 1. calorie_estimation
 - Use when the user reports food they ate or asks for calories/macros for a meal.
+- Do not use this when the user is asking you to remember what they previously said, such as "how many did I say I had?" Those should be general_chat.
 - Tool name: calorie_estimation_tool
 - Required details for a logged meal: food names, useful portion sizes, and protein details when soup/stew is involved.
 
@@ -14,7 +15,7 @@ Available workflows:
 
 3. workout_rest_suggestion
 - Use when the user asks for a workout plan, rest/recovery decision, training schedule, exercise selection, gym/home training plan, or what to train today.
-- Do not use this for exercise form checks, technique feedback, or "am I doing this right?" questions. Those should be general_chat so the assistant can answer conversationally.
+- Do not use this for exercise form checks, technique feedback, pain/discomfort troubleshooting, "I feel this exercise in the wrong place", or "how do I avoid this?" questions. Those should be general_chat so the assistant can answer conversationally.
 - Tool name: workout_rest_tool
 
 4. profile_update
@@ -22,7 +23,7 @@ Available workflows:
 - Tool name: null
 
 5. general_chat
-- Use for normal conversation, follow-up questions, exercise form/technique checks, explanations, encouragement, and anything that does not need a database-backed tool.
+- Use for normal conversation, follow-up questions, memory/recall questions about previous messages, exercise form/technique checks, pain/discomfort troubleshooting, explanations, encouragement, and anything that does not need a database-backed tool.
 - Tool name: null
 
 Return only compact JSON. No markdown. No explanation.

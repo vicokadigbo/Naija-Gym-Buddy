@@ -25,6 +25,16 @@ class FakeWorkoutLLMService:
         )
 
 
+class FakeCalorieLLMService:
+    async def generate_router_decision(self, user_message: str, context: str = "") -> str:
+        return (
+            '{"intent":"calorie_estimation","needs_more_info":true,'
+            '"missing_fields":["portion_size"],'
+            '"follow_up_question":"What quantity did you eat?",'
+            '"tool_name":null,"tool_input":null}'
+        )
+
+
 def test_calorie_message_with_missing_portions_needs_more_info() -> None:
     decision = ToolRouter().decide("I ate eba and egusi.")
 
@@ -71,3 +81,39 @@ def test_llm_workout_decision_is_guarded_for_form_check() -> None:
 
     assert decision.intent == "general_chat"
     assert decision.tool_name is None
+
+
+def test_rdl_lower_back_troubleshooting_routes_to_general_chat_without_tool() -> None:
+    decision = ToolRouter().decide("I keep feeling RDLs in my lower back, how do I avoid this?")
+
+    assert decision.intent == "general_chat"
+    assert decision.tool_name is None
+
+
+def test_llm_workout_decision_is_guarded_for_rdl_lower_back_troubleshooting() -> None:
+    decision = asyncio.run(
+        ToolRouter(FakeWorkoutLLMService()).adecide(
+            "I keep feeling RDLs in my lower back, how do I avoid this?"
+        )
+    )
+
+    assert decision.intent == "general_chat"
+    assert decision.tool_name is None
+
+
+def test_recall_question_routes_to_general_chat_without_calorie_follow_up() -> None:
+    decision = ToolRouter().decide("How many sandwiches did I say I had today?")
+
+    assert decision.intent == "general_chat"
+    assert decision.tool_name is None
+    assert decision.needs_more_info is False
+
+
+def test_llm_calorie_decision_is_guarded_for_recall_question() -> None:
+    decision = asyncio.run(
+        ToolRouter(FakeCalorieLLMService()).adecide("How many sandwiches did I say I had today?")
+    )
+
+    assert decision.intent == "general_chat"
+    assert decision.tool_name is None
+    assert decision.needs_more_info is False
