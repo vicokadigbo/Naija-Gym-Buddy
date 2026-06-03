@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from typing import Any
 from uuid import UUID
 
 from src.core.config import Settings
@@ -53,11 +54,11 @@ class AgentService:
         if decision.intent == "profile_update":
             return await self._handle_profile_update(customer, message)
         if decision.tool_name == "calorie_estimation_tool":
-            response = await self._handle_calorie_estimation(customer.customer_id, resolved_message)
+            response = await self._handle_calorie_estimation(customer.customer_id, resolved_message, context)
         elif decision.tool_name == "diet_suggestion_tool":
-            response = await self._handle_diet_suggestion(customer, message, memory)
+            response = await self._handle_diet_suggestion(customer, message, memory, context)
         elif decision.tool_name == "workout_rest_tool":
-            response = await self._handle_workout(customer, message)
+            response = await self._handle_workout(customer, message, context)
         else:
             response = await self._handle_general_chat(customer.customer_id, message, context)
 
@@ -86,17 +87,15 @@ class AgentService:
             missing_fields=[],
         )
 
-    async def _handle_calorie_estimation(self, customer_id: UUID, message: str) -> AgentFinalResponse:
+    async def _handle_calorie_estimation(self, customer_id: UUID, message: str, context: str) -> AgentFinalResponse:
         result = await self.calorie_tool.run(customer_id, message)
-        breakdown = "\n".join(
-            f"- {item.quantity} {item.name}: about {round(item.estimated_calories or 0)} calories"
-            for item in result.items
-        )
-        reply = (
-            f"Nice, I can work with that. Your meal is roughly {round(result.total_calories_estimate)} calories.\n\n"
-            f"Here is the quick breakdown:\n{breakdown}\n\n"
-            f"Macro-wise, that is about {result.protein_g}g protein, {result.carbs_g}g carbs, and {result.fat_g}g fat.\n\n"
-            f"Treat this as a {result.confidence}-confidence estimate because Nigerian meals can swing a lot with portion size, oil, and meat."
+        fallback_reply = self._fallback_calorie_reply(result)
+        reply = await self._generate_tool_reply(
+            user_message=message,
+            context=context,
+            tool_name=self.calorie_tool.name,
+            tool_result=asdict(result),
+            fallback_reply=fallback_reply,
         )
         return AgentFinalResponse(
             customer_id=customer_id,
@@ -107,19 +106,36 @@ class AgentService:
             missing_fields=[],
         )
 
+    @staticmethod
+    def _fallback_calorie_reply(result: Any) -> str:
+        breakdown = "\n".join(
+            f"- {item.quantity} {item.name}: about {round(item.estimated_calories or 0)} calories"
+            for item in result.items
+        )
+        reply = (
+            f"Nice, I can work with that. Your meal is roughly {round(result.total_calories_estimate)} calories.\n\n"
+            f"Here is the quick breakdown:\n{breakdown}\n\n"
+            f"Macro-wise, that is about {result.protein_g}g protein, {result.carbs_g}g carbs, and {result.fat_g}g fat.\n\n"
+            f"Treat this as a {result.confidence}-confidence estimate because Nigerian meals can swing a lot with portion size, oil, and meat."
+        )
+        return reply
+
     async def _handle_diet_suggestion(
         self,
         customer: CustomerContext,
         message: str,
         memory: list[dict],
+        context: str,
     ) -> AgentFinalResponse:
         food_logs = await self.repository.get_food_logs(customer.customer_id)
         result = await self.diet_tool.run(customer.customer_id, customer, message, memory, food_logs)
-        meals = "\n".join(f"- {meal}" for meal in result["suggestion"]["suggested_meals"])
-        reply = (
-            "Good question. Here are some Nigerian-friendly options that should feel realistic, not punishment food:\n"
-            f"{meals}\n\n"
-            f"Why this fits: {result['reasoning_summary']} Keep the portions sensible, add protein where you can, and do not go extreme."
+        fallback_reply = self._fallback_diet_reply(result)
+        reply = await self._generate_tool_reply(
+            user_message=message,
+            context=context,
+            tool_name=self.diet_tool.name,
+            tool_result=result,
+            fallback_reply=fallback_reply,
         )
         return AgentFinalResponse(
             customer_id=customer.customer_id,
@@ -130,17 +146,27 @@ class AgentService:
             missing_fields=[],
         )
 
-    async def _handle_workout(self, customer: CustomerContext, message: str) -> AgentFinalResponse:
+    @staticmethod
+    def _fallback_diet_reply(result: dict[str, Any]) -> str:
+        meals = "\n".join(f"- {meal}" for meal in result["suggestion"]["suggested_meals"])
+        reply = (
+            "Good question. Here are some Nigerian-friendly options that should feel realistic, not punishment food:\n"
+            f"{meals}\n\n"
+            f"Why this fits: {result['reasoning_summary']} Keep the portions sensible, add protein where you can, and do not go extreme."
+        )
+        return reply
+
+    async def _handle_workout(self, customer: CustomerContext, message: str, context: str) -> AgentFinalResponse:
         workout_history = await self.repository.get_workout_logs(customer.customer_id)
         result = await self.workout_tool.run(customer.customer_id, customer, message, workout_history)
-        exercises = "\n".join(
-            f"- {exercise.name}: {exercise.sets or ''} sets {exercise.reps or ''}".strip()
-            for exercise in result.exercises or []
+        fallback_reply = self._fallback_workout_reply(result)
+        reply = await self._generate_tool_reply(
+            user_message=message,
+            context=context,
+            tool_name=self.workout_tool.name,
+            tool_result=asdict(result),
+            fallback_reply=fallback_reply,
         )
-        if exercises:
-            reply = f"{result.summary}\n\nHere is a simple way to run it:\n{exercises}"
-        else:
-            reply = result.summary
         return AgentFinalResponse(
             customer_id=customer.customer_id,
             reply=reply,
@@ -149,6 +175,18 @@ class AgentService:
             needs_more_info=False,
             missing_fields=[],
         )
+
+    @staticmethod
+    def _fallback_workout_reply(result: Any) -> str:
+        exercises = "\n".join(
+            f"- {exercise.name}: {exercise.sets or ''} sets {exercise.reps or ''}".strip()
+            for exercise in result.exercises or []
+        )
+        if exercises:
+            reply = f"{result.summary}\n\nHere is a simple way to run it:\n{exercises}"
+        else:
+            reply = result.summary
+        return reply
 
     async def _handle_general_chat(
         self,
@@ -171,6 +209,24 @@ class AgentService:
             needs_more_info=False,
             missing_fields=[],
         )
+
+    async def _generate_tool_reply(
+        self,
+        user_message: str,
+        context: str,
+        tool_name: str,
+        tool_result: dict[str, Any],
+        fallback_reply: str,
+    ) -> str:
+        try:
+            return await self.llm_service.generate_tool_response(
+                user_message=user_message,
+                context=context,
+                tool_name=tool_name,
+                tool_result=tool_result,
+            )
+        except RuntimeError:
+            return fallback_reply
 
     @staticmethod
     def _resolve_follow_up_meal(message: str, recent_chats: list[dict]) -> str:
