@@ -33,6 +33,20 @@ CALORIE_WORDS = (
 DIET_WORDS = ("diet", "eat", "dinner", "breakfast", "lunch", "meal plan", "suggest food", "what should i eat")
 WORKOUT_WORDS = ("workout", "train", "training", "exercise", "rest", "sore", "soreness", "gym", "leg day", "push day")
 PROFILE_WORDS = ("my goal", "i can train", "i prefer", "beginner", "intermediate", "advanced", "days a week")
+FORM_CHECK_WORDS = (
+    "form",
+    "technique",
+    "posture",
+    "right",
+    "correct",
+    "doing this",
+    "is that",
+    "am i",
+    "chest out",
+    "sit upright",
+    "chin level",
+    "attachment",
+)
 PORTION_WORDS = (
     "wrap",
     "wraps",
@@ -130,6 +144,8 @@ class ToolRouter:
         intent = payload.get("intent")
         if not isinstance(intent, str) or intent not in VALID_INTENTS:
             intent = "general_chat"
+        if intent == "workout_rest_suggestion" and _is_exercise_form_question(message):
+            intent = "general_chat"
 
         needs_more_info = bool(payload.get("needs_more_info"))
         missing_fields = _string_list(payload.get("missing_fields"))
@@ -171,6 +187,8 @@ class ToolRouter:
     def _classify(message: str) -> str:
         if any(word in message for word in PROFILE_WORDS):
             return "profile_update"
+        if _is_exercise_form_question(message):
+            return "general_chat"
         if any(word in message for word in CALORIE_WORDS):
             if "what should i eat" not in message:
                 return "calorie_estimation"
@@ -205,12 +223,12 @@ class ToolRouter:
     def _calorie_follow_up(message: str) -> str:
         if "eba" in message and "egusi" in message:
             return (
-                "How many wraps of eba did you eat, and how much egusi soup did you take? "
-                "Also, did you add meat, fish, or any other protein?"
+                "Nice, I can estimate that. How many wraps of eba did you eat, how much egusi did you take, "
+                "and did you add meat, fish, or another protein?"
             )
         if any(word in message for word in SOUP_WORDS):
-            return "What portion size did you eat, and did you add meat, fish, egg, or any other protein?"
-        return "What quantity or portion size did you eat? For example: cups, wraps, plates, bowls, or pieces."
+            return "Got it. What portion size did you eat, and did you add meat, fish, egg, or another protein?"
+        return "Got it. What quantity or portion size did you eat? Cups, wraps, plates, bowls, or pieces all work."
 
 
 def _loads_json_object(text: str) -> dict[str, Any]:
@@ -235,3 +253,30 @@ def _string_list(value: object) -> list[str]:
     if not isinstance(value, list):
         return []
     return [item for item in value if isinstance(item, str) and item.strip()]
+
+
+def _is_exercise_form_question(message: str) -> bool:
+    lowered = message.lower()
+    has_form_language = any(word in lowered for word in FORM_CHECK_WORDS)
+    has_question_shape = "?" in lowered or any(phrase in lowered for phrase in ("is that", "is this", "am i", "should i"))
+    has_workout_context = any(
+        word in lowered
+        for word in (
+            "pull",
+            "row",
+            "lat",
+            "pulldown",
+            "bench",
+            "squat",
+            "deadlift",
+            "press",
+            "curl",
+            "attachment",
+            "chest",
+            "chin",
+            "shoulder",
+            "elbow",
+            "back",
+        )
+    )
+    return has_form_language and (has_question_shape or has_workout_context)

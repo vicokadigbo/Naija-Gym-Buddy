@@ -32,13 +32,13 @@ class AgentService:
         customer = await self.customer_service.get_or_create_customer(customer_id)
         memory, recent_chats = await self.memory_service.load_context(customer.customer_id)
         resolved_message = self._resolve_follow_up_meal(message, recent_chats)
-        context = self.memory_service.format_context(memory)
+        context = self._format_runtime_context(memory, recent_chats)
         decision = await self.router.adecide(resolved_message, context)
 
         await self.repository.save_chat_message(customer.customer_id, "user", message, decision.intent)
 
         if decision.needs_more_info:
-            reply = decision.follow_up_question or "Can you share a little more detail?"
+            reply = decision.follow_up_question or "I am close, but I need one more detail from you. Can you share a little more?"
             await self.repository.save_chat_message(customer.customer_id, "assistant", reply, decision.intent)
             await self.memory_service.remember_user_message(customer.customer_id, message, decision.intent)
             return AgentFinalResponse(
@@ -59,7 +59,7 @@ class AgentService:
         elif decision.tool_name == "workout_rest_tool":
             response = await self._handle_workout(customer, message)
         else:
-            response = await self._handle_general_chat(customer.customer_id, message, memory)
+            response = await self._handle_general_chat(customer.customer_id, message, context)
 
         await self.repository.save_chat_message(customer.customer_id, "assistant", response.reply, response.intent)
         await self.memory_service.remember_user_message(customer.customer_id, message, response.intent)
@@ -69,9 +69,12 @@ class AgentService:
         updates = await self.customer_service.update_profile_from_message(customer, message)
         if updates:
             labels = ", ".join(key.replace("_", " ") for key in updates)
-            reply = f"Got it. I have updated your profile for: {labels}."
+            reply = f"Nice, I have updated your profile for: {labels}. I will use that when planning meals and training suggestions."
         else:
-            reply = "I can update your profile. Tell me your goal, workout days, experience level, diet preference, or workout location."
+            reply = (
+                "I can tune your profile so my suggestions fit you better. Tell me things like your goal, "
+                "how many days you train, your experience level, diet preference, or whether you prefer home or gym workouts."
+            )
         await self.repository.save_chat_message(customer.customer_id, "assistant", reply, "profile_update")
         await self.memory_service.remember_user_message(customer.customer_id, message, "profile_update")
         return AgentFinalResponse(
@@ -90,10 +93,10 @@ class AgentService:
             for item in result.items
         )
         reply = (
-            f"Estimated total is about {round(result.total_calories_estimate)} calories.\n\n"
-            f"Breakdown:\n{breakdown}\n\n"
-            f"Macros: about {result.protein_g}g protein, {result.carbs_g}g carbs, and {result.fat_g}g fat.\n"
-            f"This is a {result.confidence}-confidence estimate. {result.notes}"
+            f"Nice, I can work with that. Your meal is roughly {round(result.total_calories_estimate)} calories.\n\n"
+            f"Here is the quick breakdown:\n{breakdown}\n\n"
+            f"Macro-wise, that is about {result.protein_g}g protein, {result.carbs_g}g carbs, and {result.fat_g}g fat.\n\n"
+            f"Treat this as a {result.confidence}-confidence estimate because Nigerian meals can swing a lot with portion size, oil, and meat."
         )
         return AgentFinalResponse(
             customer_id=customer_id,
@@ -114,9 +117,9 @@ class AgentService:
         result = await self.diet_tool.run(customer.customer_id, customer, message, memory, food_logs)
         meals = "\n".join(f"- {meal}" for meal in result["suggestion"]["suggested_meals"])
         reply = (
-            "Here are practical Nigerian-friendly options:\n"
+            "Good question. Here are some Nigerian-friendly options that should feel realistic, not punishment food:\n"
             f"{meals}\n\n"
-            f"Why: {result['reasoning_summary']} Keep it balanced and avoid extreme restriction."
+            f"Why this fits: {result['reasoning_summary']} Keep the portions sensible, add protein where you can, and do not go extreme."
         )
         return AgentFinalResponse(
             customer_id=customer.customer_id,
@@ -134,7 +137,10 @@ class AgentService:
             f"- {exercise.name}: {exercise.sets or ''} sets {exercise.reps or ''}".strip()
             for exercise in result.exercises or []
         )
-        reply = f"{result.summary}\n\n{exercises}" if exercises else result.summary
+        if exercises:
+            reply = f"{result.summary}\n\nHere is a simple way to run it:\n{exercises}"
+        else:
+            reply = result.summary
         return AgentFinalResponse(
             customer_id=customer.customer_id,
             reply=reply,
@@ -148,13 +154,15 @@ class AgentService:
         self,
         customer_id: UUID,
         message: str,
-        memory: list[dict],
+        context: str,
     ) -> AgentFinalResponse:
-        context = self.memory_service.format_context(memory)
         try:
             reply = await self.llm_service.generate_reply(message, context)
         except RuntimeError:
-            reply = "I can help with Nigerian meal calories, diet suggestions, and workout or rest planning. What would you like to work on?"
+            reply = (
+                "I am here with you. I can help with Nigerian meal calories, food choices, workouts, or rest planning. "
+                "What are we working on today?"
+            )
         return AgentFinalResponse(
             customer_id=customer_id,
             reply=reply,
@@ -180,6 +188,23 @@ class AgentService:
                 if previous:
                     return f"{previous}. Follow-up details: {message}"
         return message
+
+    def _format_runtime_context(self, memory: list[dict], recent_chats: list[dict]) -> str:
+        lines = []
+        saved_context = self.memory_service.format_context(memory)
+        if saved_context:
+            lines.append(saved_context)
+
+        recent_lines = []
+        for chat in recent_chats[-8:]:
+            role = chat.get("role")
+            content = str(chat.get("content") or "").strip()
+            if role in {"user", "assistant"} and content:
+                recent_lines.append(f"{role}: {content}")
+
+        if recent_lines:
+            lines.append("Recent conversation:\n" + "\n".join(recent_lines))
+        return "\n\n".join(lines)
 
 
 def final_response_to_dict(response: AgentFinalResponse) -> dict:

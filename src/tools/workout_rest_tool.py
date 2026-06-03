@@ -80,7 +80,7 @@ def _build_recommendation(input_data: WorkoutRestInput) -> WorkoutRestResult:
     if soreness >= 4 or energy <= 2 or "rest" in (input_data.request_text or "").lower():
         return WorkoutRestResult(
             recommendation_type="rest",
-            summary="Take a recovery day today. Do light walking, mobility work, hydrate well, and return to training when soreness drops.",
+            summary="Your body is probably asking for recovery today. Take the rest day without guilt: do light walking, easy mobility, hydrate well, and come back when the soreness drops.",
             exercises=[
                 WorkoutExercise(name="Easy walk", reps="20-30 minutes"),
                 WorkoutExercise(name="Mobility flow", reps="10 minutes"),
@@ -104,6 +104,6 @@ def _build_recommendation(input_data: WorkoutRestInput) -> WorkoutRestResult:
         ]
     return WorkoutRestResult(
         recommendation_type="workout",
-        summary="Do a moderate full-body session today. Keep 1-2 reps in reserve and stop if pain feels sharp or unusual.",
+        summary="You look good for a moderate full-body session today. Keep 1-2 reps in reserve, move cleanly, and stop if anything feels sharp or unusual.",
         exercises=exercises,
     )
