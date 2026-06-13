@@ -197,8 +197,13 @@ class ToolRouter:
             missing_fields = []
             follow_up_question = None
 
+        tool_input = payload.get("tool_input")
+        if not isinstance(tool_input, dict):
+            tool_input = None
+
         if intent == "calorie_estimation":
-            lowered_message = message.lower()
+            calorie_text = _tool_input_text(tool_input, ("raw_meal_text", "request_text"), message)
+            lowered_message = calorie_text.lower()
             missing_fields = self._missing_calorie_fields(lowered_message) or missing_fields
             if missing_fields:
                 return AgentDecision(
@@ -214,8 +219,7 @@ class ToolRouter:
         if needs_more_info:
             tool_name = None
 
-        tool_input = payload.get("tool_input")
-        if not isinstance(tool_input, dict):
+        if tool_input is None:
             tool_input = {"request_text": message} if tool_name else None
 
         return AgentDecision(
@@ -299,6 +303,16 @@ def _string_list(value: object) -> list[str]:
     if not isinstance(value, list):
         return []
     return [item for item in value if isinstance(item, str) and item.strip()]
+
+
+def _tool_input_text(tool_input: dict[str, Any] | None, keys: tuple[str, ...], default: str) -> str:
+    if not isinstance(tool_input, dict):
+        return default
+    for key in keys:
+        value = tool_input.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return default
 
 
 def _is_recall_question(message: str) -> bool:

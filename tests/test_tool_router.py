@@ -35,6 +35,16 @@ class FakeCalorieLLMService:
         )
 
 
+class FakeResolvedCalorieLLMService:
+    async def generate_router_decision(self, user_message: str, context: str = "") -> str:
+        return (
+            '{"intent":"calorie_estimation","needs_more_info":false,'
+            '"missing_fields":[],"follow_up_question":null,'
+            '"tool_name":"calorie_estimation_tool",'
+            '"tool_input":{"raw_meal_text":"I ate eba and egusi. Follow-up details: 2 wraps and beef"}}'
+        )
+
+
 def test_calorie_message_with_missing_portions_needs_more_info() -> None:
     decision = ToolRouter().decide("I ate eba and egusi.")
 
@@ -117,3 +127,20 @@ def test_llm_calorie_decision_is_guarded_for_recall_question() -> None:
     assert decision.intent == "general_chat"
     assert decision.tool_name is None
     assert decision.needs_more_info is False
+
+
+def test_llm_calorie_follow_up_can_resolve_tool_input_from_context() -> None:
+    context = (
+        "Recent conversation:\n"
+        "user: I ate eba and egusi.\n"
+        "assistant: How many wraps of eba did you eat, and did you add meat or fish?"
+    )
+
+    decision = asyncio.run(ToolRouter(FakeResolvedCalorieLLMService()).adecide("2 wraps and beef", context))
+
+    assert decision.intent == "calorie_estimation"
+    assert decision.needs_more_info is False
+    assert decision.tool_name == "calorie_estimation_tool"
+    assert decision.tool_input == {
+        "raw_meal_text": "I ate eba and egusi. Follow-up details: 2 wraps and beef"
+    }

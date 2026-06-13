@@ -8,6 +8,9 @@ Available workflows:
 - Do not use this when the user is asking you to remember what they previously said, such as "how many did I say I had?" Those should be general_chat.
 - Tool name: calorie_estimation_tool
 - Required details for a logged meal: food names, useful portion sizes, and protein details when soup/stew is involved.
+- If the user is answering your previous calorie follow-up, use the recent conversation context to decide whether the missing details are now enough.
+- When enough details are available from the current message plus context, set needs_more_info to false and put the complete meal text in tool_input.raw_meal_text.
+- Do not invent missing foods, portions, or protein details. If context plus the current message is still incomplete, ask one follow-up question instead of using a tool.
 
 2. diet_suggestion
 - Use when the user asks what to eat, meal ideas, meal plans, diet advice, or Nigerian-friendly food options.
@@ -35,6 +38,6 @@ Schema:
   "missing_fields": ["field_name"],
   "follow_up_question": "short user-facing question or null",
   "tool_name": "tool name or null",
-  "tool_input": {"request_text": "original user message"}
+  "tool_input": {"request_text": "original user message", "raw_meal_text": "complete meal text for calorie_estimation when relevant"}
 }
 """

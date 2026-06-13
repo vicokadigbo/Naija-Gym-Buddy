@@ -32,9 +32,8 @@ class AgentService:
     async def chat(self, customer_id: UUID | None, message: str) -> AgentFinalResponse:
         customer = await self.customer_service.get_or_create_customer(customer_id)
         memory, recent_chats = await self.memory_service.load_context(customer.customer_id)
-        resolved_message = self._resolve_follow_up_meal(message, recent_chats)
         context = self._format_runtime_context(memory, recent_chats)
-        decision = await self.router.adecide(resolved_message, context)
+        decision = await self.router.adecide(message, context)
 
         await self.repository.save_chat_message(customer.customer_id, "user", message, decision.intent)
 
@@ -54,11 +53,25 @@ class AgentService:
         if decision.intent == "profile_update":
             return await self._handle_profile_update(customer, message)
         if decision.tool_name == "calorie_estimation_tool":
-            response = await self._handle_calorie_estimation(customer.customer_id, resolved_message, context)
+            raw_meal_text = self._tool_input_text(decision.tool_input, ("raw_meal_text", "request_text"), message)
+            response = await self._handle_calorie_estimation(
+                customer.customer_id,
+                raw_meal_text,
+                context,
+                user_message=message,
+            )
         elif decision.tool_name == "diet_suggestion_tool":
-            response = await self._handle_diet_suggestion(customer, message, memory, context)
+            request_text = self._tool_input_text(decision.tool_input, ("request_text",), message)
+            response = await self._handle_diet_suggestion(
+                customer,
+                request_text,
+                memory,
+                context,
+                user_message=message,
+            )
         elif decision.tool_name == "workout_rest_tool":
-            response = await self._handle_workout(customer, message, context)
+            request_text = self._tool_input_text(decision.tool_input, ("request_text",), message)
+            response = await self._handle_workout(customer, request_text, context, user_message=message)
         else:
             response = await self._handle_general_chat(customer.customer_id, message, context)
 
@@ -87,11 +100,17 @@ class AgentService:
             missing_fields=[],
         )
 
-    async def _handle_calorie_estimation(self, customer_id: UUID, message: str, context: str) -> AgentFinalResponse:
-        result = await self.calorie_tool.run(customer_id, message)
+    async def _handle_calorie_estimation(
+        self,
+        customer_id: UUID,
+        raw_meal_text: str,
+        context: str,
+        user_message: str,
+    ) -> AgentFinalResponse:
+        result = await self.calorie_tool.run(customer_id, raw_meal_text)
         fallback_reply = self._fallback_calorie_reply(result)
         reply = await self._generate_tool_reply(
-            user_message=message,
+            user_message=user_message,
             context=context,
             tool_name=self.calorie_tool.name,
             tool_result=asdict(result),
@@ -123,15 +142,16 @@ class AgentService:
     async def _handle_diet_suggestion(
         self,
         customer: CustomerContext,
-        message: str,
+        request_text: str,
         memory: list[dict],
         context: str,
+        user_message: str,
     ) -> AgentFinalResponse:
         food_logs = await self.repository.get_food_logs(customer.customer_id)
-        result = await self.diet_tool.run(customer.customer_id, customer, message, memory, food_logs)
+        result = await self.diet_tool.run(customer.customer_id, customer, request_text, memory, food_logs)
         fallback_reply = self._fallback_diet_reply(result)
         reply = await self._generate_tool_reply(
-            user_message=message,
+            user_message=user_message,
             context=context,
             tool_name=self.diet_tool.name,
             tool_result=result,
@@ -156,12 +176,18 @@ class AgentService:
         )
         return reply
 
-    async def _handle_workout(self, customer: CustomerContext, message: str, context: str) -> AgentFinalResponse:
+    async def _handle_workout(
+        self,
+        customer: CustomerContext,
+        request_text: str,
+        context: str,
+        user_message: str,
+    ) -> AgentFinalResponse:
         workout_history = await self.repository.get_workout_logs(customer.customer_id)
-        result = await self.workout_tool.run(customer.customer_id, customer, message, workout_history)
+        result = await self.workout_tool.run(customer.customer_id, customer, request_text, workout_history)
         fallback_reply = self._fallback_workout_reply(result)
         reply = await self._generate_tool_reply(
-            user_message=message,
+            user_message=user_message,
             context=context,
             tool_name=self.workout_tool.name,
             tool_result=asdict(result),
@@ -229,21 +255,14 @@ class AgentService:
             return fallback_reply
 
     @staticmethod
-    def _resolve_follow_up_meal(message: str, recent_chats: list[dict]) -> str:
-        lowered = message.lower()
-        has_quantity = any(token in lowered for token in ("wrap", "cup", "bowl", "piece", "plate", "serving")) or any(
-            digit in lowered for digit in ("1", "2", "3", "4", "5")
-        )
-        has_known_food = any(food in lowered for food in ("eba", "egusi", "rice", "beans", "yam", "plantain", "akara", "suya"))
-        if not has_quantity or has_known_food:
-            return message
-
-        for chat in reversed(recent_chats):
-            if chat.get("role") == "user" and chat.get("intent") == "calorie_estimation":
-                previous = str(chat.get("content") or "")
-                if previous:
-                    return f"{previous}. Follow-up details: {message}"
-        return message
+    def _tool_input_text(tool_input: dict[str, Any] | None, keys: tuple[str, ...], default: str) -> str:
+        if not isinstance(tool_input, dict):
+            return default
+        for key in keys:
+            value = tool_input.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return default
 
     def _format_runtime_context(self, memory: list[dict], recent_chats: list[dict]) -> str:
         lines = []
