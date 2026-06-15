@@ -51,7 +51,7 @@ class AgentService:
             )
 
         if decision.intent == "profile_update":
-            return await self._handle_profile_update(customer, message)
+            return await self._handle_profile_update(customer, message, context)
         if decision.tool_name == "calorie_estimation_tool":
             raw_meal_text = self._tool_input_text(decision.tool_input, ("raw_meal_text", "request_text"), message)
             response = await self._handle_calorie_estimation(
@@ -79,8 +79,18 @@ class AgentService:
         await self.memory_service.remember_user_message(customer.customer_id, message, response.intent)
         return response
 
-    async def _handle_profile_update(self, customer: CustomerContext, message: str) -> AgentFinalResponse:
-        updates = await self.customer_service.update_profile_from_message(customer, message)
+    async def _handle_profile_update(
+        self,
+        customer: CustomerContext,
+        message: str,
+        context: str,
+    ) -> AgentFinalResponse:
+        try:
+            profile_updates = await self.llm_service.generate_profile_update(message, context)
+        except RuntimeError:
+            profile_updates = {}
+
+        updates = await self.customer_service.update_profile(customer, profile_updates)
         if updates:
             labels = ", ".join(key.replace("_", " ") for key in updates)
             reply = f"Nice, I have updated your profile for: {labels}. I will use that when planning meals and training suggestions."
