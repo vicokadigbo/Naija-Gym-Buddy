@@ -207,19 +207,19 @@ def test_llm_router_repairs_stale_packaged_food_follow_up() -> None:
     }
 
 
-def test_invalid_llm_intent_raises_routing_error() -> None:
-    try:
-        asyncio.run(ToolRouter(FakeInvalidIntentLLMService()).adecide("hello"))
-    except RuntimeError as exc:
-        assert "routing model" in str(exc).lower()
-    else:
-        raise AssertionError("Expected RuntimeError for invalid router intent")
+def test_invalid_llm_intent_falls_back_to_general_chat() -> None:
+    decision = asyncio.run(ToolRouter(FakeInvalidIntentLLMService()).adecide("hello"))
+
+    assert decision.intent == "general_chat"
+    assert decision.needs_more_info is False
+    assert decision.tool_name is None
+    assert decision.tool_calls == []
 
 
-def test_invalid_llm_json_raises_routing_error() -> None:
-    try:
-        asyncio.run(ToolRouter(FakeInvalidJSONLLMService()).adecide("hello"))
-    except RuntimeError as exc:
-        assert "routing model" in str(exc).lower()
-    else:
-        raise AssertionError("Expected RuntimeError for invalid router JSON")
+def test_invalid_llm_json_falls_back_to_general_chat() -> None:
+    decision = asyncio.run(ToolRouter(FakeInvalidJSONLLMService()).adecide("where do I stay again?"))
+
+    assert decision.intent == "general_chat"
+    assert decision.needs_more_info is False
+    assert decision.tool_name is None
+    assert decision.tool_calls == []

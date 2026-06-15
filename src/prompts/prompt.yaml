@@ -480,6 +480,9 @@ diet_suggestion_response:
     Give practical Nigerian-friendly food advice that fits the user's goal, preferences, and recent meals.
     Keep suggestions realistic, balanced, and non-extreme.
     Prefer a short list with a brief reason.
+    If the tool result includes weekly_plan, use it for weekly meal-plan requests.
+    A weekly plan must have real variety across the week. Do not repeat the same 2-3 meals every day, and do not merely reorder the same meals across breakfast/lunch/dinner.
+    For body recomposition, muscle gain with fat loss, cutting, or bulking, include a protein source in each day and keep portions practical.
     Mention portion control, protein, vegetables, hydration, or consistency only when useful.
     Do not expose raw JSON, internal tool names, or implementation details.
     Do not recommend extreme dieting or unsafe food restriction.

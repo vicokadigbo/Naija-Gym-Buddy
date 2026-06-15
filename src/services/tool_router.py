@@ -47,8 +47,8 @@ class ToolRouter:
             )
             return decision
         except (RuntimeError, TypeError, ValueError, json.JSONDecodeError) as exc:
-            logger.warning("LLM tool routing failed: %s", exc)
-            raise RuntimeError("The routing model could not produce a usable decision.") from exc
+            logger.warning("LLM tool routing failed; falling back to general_chat: %s", exc)
+            return _general_chat_fallback_decision()
 
     async def _try_repair_decision(
         self,
@@ -138,6 +138,18 @@ def _loads_json_object(text: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("Router model returned JSON that is not an object.")
     return payload
+
+
+def _general_chat_fallback_decision() -> AgentDecision:
+    return AgentDecision(
+        intent="general_chat",
+        needs_more_info=False,
+        follow_up_question=None,
+        tool_name=None,
+        tool_input=None,
+        missing_fields=[],
+        tool_calls=[],
+    )
 
 
 def _string_list(value: object) -> list[str]:

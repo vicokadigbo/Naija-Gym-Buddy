@@ -135,6 +135,8 @@ def test_tool_response_prompts_are_specific_to_each_tool() -> None:
     assert "total calories first" in calorie_prompt
     assert "Always respect the tool confidence field" in calorie_prompt
     assert "Nigerian-friendly food advice" in diet_prompt
+    assert "weekly_plan" in diet_prompt
+    assert "Do not repeat the same 2-3 meals every day" in diet_prompt
     assert "workout, rest, or how to train today" in workout_prompt
     assert "Include source names and links" in web_search_prompt
     assert "Tavily-derived provider_score, source_quality, and source_quality_reason" in web_search_prompt
