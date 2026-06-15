@@ -1,4 +1,5 @@
 from src.services.llm_service import LLMService, _tool_response_prompt_name
+from src.core.config import Settings
 
 
 def test_build_general_chat_messages_include_general_chat_prompt() -> None:
@@ -67,3 +68,14 @@ def test_tool_response_prompt_name_rejects_unknown_tool() -> None:
         assert "No response prompt configured" in str(exc)
     else:
         raise AssertionError("Expected RuntimeError for unknown tool prompt")
+
+
+def test_llm_service_reuses_hugging_face_client_for_same_token() -> None:
+    service = LLMService(Settings())
+
+    first = service._get_client("token-one")
+    second = service._get_client("token-one")
+    third = service._get_client("token-two")
+
+    assert first is second
+    assert third is not first

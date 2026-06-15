@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import asdict
 from typing import Any
 from uuid import UUID
@@ -61,12 +62,14 @@ class AgentService:
             if not decision.follow_up_question:
                 raise RuntimeError("Routing model requested more information without a follow-up question.")
             reply = decision.follow_up_question
-            await self.repository.save_chat_message(customer.customer_id, "assistant", reply, decision.intent)
-            await self.memory_service.remember_pending_clarification(
-                customer.customer_id,
-                decision.intent,
-                message,
-                reply,
+            await asyncio.gather(
+                self.repository.save_chat_message(customer.customer_id, "assistant", reply, decision.intent),
+                self.memory_service.remember_pending_clarification(
+                    customer.customer_id,
+                    decision.intent,
+                    message,
+                    reply,
+                ),
             )
             logger.info(
                 "agent.chat.needs_more_info customer_id=%s intent=%s missing_fields=%s follow_up=%s",
@@ -122,8 +125,10 @@ class AgentService:
         else:
             response = await self._handle_general_chat(customer.customer_id, message, context)
 
-        await self.repository.save_chat_message(customer.customer_id, "assistant", response.reply, response.intent)
-        await self.memory_service.remember_clarification_resolution(customer.customer_id, message, memory)
+        await asyncio.gather(
+            self.repository.save_chat_message(customer.customer_id, "assistant", response.reply, response.intent),
+            self.memory_service.remember_clarification_resolution(customer.customer_id, message, memory),
+        )
         logger.info(
             "agent.chat.done customer_id=%s intent=%s tool_used=%s reply_chars=%s",
             customer.customer_id,
@@ -142,12 +147,20 @@ class AgentService:
         profile_updates = await self.llm_service.generate_profile_update(message, context)
         updates = await self.customer_service.update_profile(customer, profile_updates)
         logger.info("agent.profile_update customer_id=%s update_keys=%s", customer.customer_id, list(updates.keys()))
-        await self.memory_service.remember_profile_update(customer.customer_id, self._profile_memory_snapshot(customer, updates))
-        reply = await self._generate_tool_reply(
-            user_message=message,
-            context=context,
-            tool_name="profile_update",
-            tool_result={"updates": updates},
+        remember_task = asyncio.create_task(
+            self.memory_service.remember_profile_update(
+                customer.customer_id,
+                self._profile_memory_snapshot(customer, updates),
+            )
+        )
+        reply, _ = await asyncio.gather(
+            self._generate_tool_reply(
+                user_message=message,
+                context=context,
+                tool_name="profile_update",
+                tool_result={"updates": updates},
+            ),
+            remember_task,
         )
         await self.repository.save_chat_message(customer.customer_id, "assistant", reply, "profile_update")
         logger.info("agent.profile_update.done customer_id=%s reply_chars=%s", customer.customer_id, len(reply))

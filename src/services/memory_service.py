@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -35,8 +36,10 @@ class MemoryService:
         self.repository = repository
 
     async def load_context(self, customer_id: UUID) -> tuple[list[dict], list[dict]]:
-        memory = await self.repository.get_memory(customer_id)
-        chats = await self.repository.get_recent_chat_messages(customer_id)
+        memory, chats = await asyncio.gather(
+            self.repository.get_memory(customer_id),
+            self.repository.get_recent_chat_messages(customer_id),
+        )
         return memory, chats
 
     async def remember_pending_clarification(

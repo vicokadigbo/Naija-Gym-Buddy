@@ -16,6 +16,8 @@ logger = get_logger(__name__)
 class LLMService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._client: AsyncInferenceClient | None = None
+        self._client_token: str | None = None
 
     async def generate_reply(self, user_message: str, context: str = "") -> str:
         token, model_id = self.settings.require_hugging_face()
@@ -64,7 +66,7 @@ class LLMService:
                 token,
                 model_id,
                 messages,
-                max_tokens=350,
+                max_tokens=300,
                 temperature=0.0,
             )
         except InferenceTimeoutError as exc:
@@ -107,7 +109,7 @@ class LLMService:
                 token,
                 model_id,
                 messages,
-                max_tokens=350,
+                max_tokens=300,
                 temperature=0.0,
             )
         except InferenceTimeoutError as exc:
@@ -139,7 +141,7 @@ class LLMService:
                 token,
                 model_id,
                 messages,
-                max_tokens=300,
+                max_tokens=240,
                 temperature=0.0,
             )
         except InferenceTimeoutError as exc:
@@ -192,7 +194,7 @@ class LLMService:
                 token,
                 model_id,
                 messages,
-                max_tokens=650,
+                max_tokens=500,
                 temperature=0.55,
             )
         except InferenceTimeoutError as exc:
@@ -210,21 +212,27 @@ class LLMService:
         logger.info("llm.tool_response.done tool_name=%s reply_chars=%s", tool_name, len(reply))
         return reply
 
-    @staticmethod
     async def _chat_completion(
+        self,
         token: str,
         model_id: str,
         messages: list[dict[str, str]],
         max_tokens: int = 500,
         temperature: float = 0.7,
     ) -> object:
-        client = AsyncInferenceClient(provider="auto", api_key=token, timeout=30)
+        client = self._get_client(token)
         return await client.chat_completion(
             model=model_id,
             messages=messages,
             max_tokens=max_tokens,
             temperature=temperature,
         )
+
+    def _get_client(self, token: str) -> AsyncInferenceClient:
+        if self._client is None or self._client_token != token:
+            self._client = AsyncInferenceClient(provider="auto", api_key=token, timeout=30)
+            self._client_token = token
+        return self._client
 
     @staticmethod
     def _build_messages(

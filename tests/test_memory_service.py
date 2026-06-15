@@ -54,6 +54,14 @@ class FakeRepository:
             }
         )
 
+    async def get_memory(self, customer_id: object) -> list[dict]:
+        await asyncio.sleep(0.01)
+        return [{"memory_type": "profile_note", "summary": "goal=build muscle"}]
+
+    async def get_recent_chat_messages(self, customer_id: object) -> list[dict]:
+        await asyncio.sleep(0.01)
+        return [{"role": "user", "content": "hello"}]
+
 
 def test_memory_service_saves_structured_tool_and_profile_summaries() -> None:
     repository = FakeRepository()
@@ -92,6 +100,16 @@ def test_memory_service_saves_structured_tool_and_profile_summaries() -> None:
     assert "calories=940" in str(repository.memory_rows[1]["summary"])
     assert repository.memory_rows[1]["mode"] == "insert"
     assert "recommendation=rest" in str(repository.memory_rows[2]["summary"])
+
+
+def test_load_context_fetches_memory_and_chats() -> None:
+    repository = FakeRepository()
+    service = MemoryService(repository)  # type: ignore[arg-type]
+
+    memory, chats = asyncio.run(service.load_context(uuid4()))
+
+    assert memory == [{"memory_type": "profile_note", "summary": "goal=build muscle"}]
+    assert chats == [{"role": "user", "content": "hello"}]
 
 
 def test_format_context_labels_and_limits_memory() -> None:
