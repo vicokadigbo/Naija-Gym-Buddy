@@ -55,12 +55,6 @@ class CalorieEstimationTool:
                 "estimate_notes": result.notes,
             }
         )
-        await self.repository.save_memory(
-            customer_id,
-            "recent_calorie_estimate",
-            f"{raw_meal_text}: about {round(result.total_calories_estimate)} calories.",
-            3,
-        )
         await self.repository.save_tool_call(
             {
                 "customer_id": str(customer_id),

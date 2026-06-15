@@ -62,7 +62,12 @@ class AgentService:
                 raise RuntimeError("Routing model requested more information without a follow-up question.")
             reply = decision.follow_up_question
             await self.repository.save_chat_message(customer.customer_id, "assistant", reply, decision.intent)
-            await self.memory_service.remember_user_message(customer.customer_id, message, decision.intent)
+            await self.memory_service.remember_pending_clarification(
+                customer.customer_id,
+                decision.intent,
+                message,
+                reply,
+            )
             logger.info(
                 "agent.chat.needs_more_info customer_id=%s intent=%s missing_fields=%s follow_up=%s",
                 customer.customer_id,
@@ -118,7 +123,7 @@ class AgentService:
             response = await self._handle_general_chat(customer.customer_id, message, context)
 
         await self.repository.save_chat_message(customer.customer_id, "assistant", response.reply, response.intent)
-        await self.memory_service.remember_user_message(customer.customer_id, message, response.intent)
+        await self.memory_service.remember_clarification_resolution(customer.customer_id, message, memory)
         logger.info(
             "agent.chat.done customer_id=%s intent=%s tool_used=%s reply_chars=%s",
             customer.customer_id,
@@ -137,6 +142,7 @@ class AgentService:
         profile_updates = await self.llm_service.generate_profile_update(message, context)
         updates = await self.customer_service.update_profile(customer, profile_updates)
         logger.info("agent.profile_update customer_id=%s update_keys=%s", customer.customer_id, list(updates.keys()))
+        await self.memory_service.remember_profile_update(customer.customer_id, self._profile_memory_snapshot(customer, updates))
         reply = await self._generate_tool_reply(
             user_message=message,
             context=context,
@@ -144,7 +150,6 @@ class AgentService:
             tool_result={"updates": updates},
         )
         await self.repository.save_chat_message(customer.customer_id, "assistant", reply, "profile_update")
-        await self.memory_service.remember_user_message(customer.customer_id, message, "profile_update")
         logger.info("agent.profile_update.done customer_id=%s reply_chars=%s", customer.customer_id, len(reply))
         return AgentFinalResponse(
             customer_id=customer.customer_id,
@@ -177,6 +182,7 @@ class AgentService:
             tool_name=self.calorie_tool.name,
             tool_result=asdict(result),
         )
+        await self.memory_service.remember_calorie_estimate(customer_id, raw_meal_text, result)
         return AgentFinalResponse(
             customer_id=customer_id,
             reply=reply,
@@ -217,6 +223,7 @@ class AgentService:
             tool_name=self.diet_tool.name,
             tool_result=result,
         )
+        await self.memory_service.remember_diet_suggestion(customer.customer_id, request_text, result)
         return AgentFinalResponse(
             customer_id=customer.customer_id,
             reply=reply,
@@ -255,6 +262,7 @@ class AgentService:
             tool_name=self.workout_tool.name,
             tool_result=asdict(result),
         )
+        await self.memory_service.remember_workout_suggestion(customer.customer_id, request_text, result)
         return AgentFinalResponse(
             customer_id=customer.customer_id,
             reply=reply,
@@ -284,6 +292,7 @@ class AgentService:
                 raw_meal_text = self._tool_input_text(tool_input, ("raw_meal_text", "request_text"), user_message)
                 result = await self.calorie_tool.run(customer.customer_id, raw_meal_text, runtime_context=context)
                 results.append({"tool_name": tool_name, "result": asdict(result)})
+                await self.memory_service.remember_calorie_estimate(customer.customer_id, raw_meal_text, result)
                 logger.info("agent.tools.multi.call_done customer_id=%s tool=%s", customer.customer_id, tool_name)
             elif tool_name == "diet_suggestion_tool":
                 request_text = self._tool_input_text(tool_input, ("request_text",), user_message)
@@ -297,6 +306,7 @@ class AgentService:
                     runtime_context=context,
                 )
                 results.append({"tool_name": tool_name, "result": result})
+                await self.memory_service.remember_diet_suggestion(customer.customer_id, request_text, result)
                 logger.info("agent.tools.multi.call_done customer_id=%s tool=%s", customer.customer_id, tool_name)
             elif tool_name == "workout_rest_tool":
                 request_text = self._tool_input_text(tool_input, ("request_text",), user_message)
@@ -309,6 +319,7 @@ class AgentService:
                     runtime_context=context,
                 )
                 results.append({"tool_name": tool_name, "result": asdict(result)})
+                await self.memory_service.remember_workout_suggestion(customer.customer_id, request_text, result)
                 logger.info("agent.tools.multi.call_done customer_id=%s tool=%s", customer.customer_id, tool_name)
             elif tool_name == "web_search_tool":
                 result = await self._run_web_search(customer, tool_input, context, user_message)
@@ -451,12 +462,7 @@ class AgentService:
         if not source_urls:
             return
 
-        await self.repository.save_memory(
-            customer_id,
-            "web_search_answer",
-            f"Web answer: {preview(final_answer, 240)} Sources: {', '.join(source_urls[:5])}",
-            2,
-        )
+        await self.memory_service.remember_web_search_answer(customer_id, final_answer, source_urls)
 
     @staticmethod
     def _tool_input_text(tool_input: dict[str, Any] | None, keys: tuple[str, ...], default: str) -> str:
@@ -484,6 +490,20 @@ class AgentService:
         if recent_lines:
             lines.append("Recent conversation:\n" + "\n".join(recent_lines))
         return "\n\n".join(lines)
+
+    @staticmethod
+    def _profile_memory_snapshot(customer: CustomerContext, updates: dict[str, object]) -> dict[str, object]:
+        snapshot: dict[str, object] = {
+            "fitness_goal": customer.fitness_goal,
+            "experience_level": customer.experience_level,
+            "workout_days_per_week": customer.workout_days_per_week,
+            "preferred_workout_location": customer.preferred_workout_location,
+            "diet_preference": customer.diet_preference,
+            "allergies_or_restrictions": customer.allergies_or_restrictions,
+            "notes": customer.notes,
+        }
+        snapshot.update(updates)
+        return {key: value for key, value in snapshot.items() if value not in (None, "", [])}
 
 
 def final_response_to_dict(response: AgentFinalResponse) -> dict:

@@ -133,8 +133,9 @@ class SupabaseRepository:
         memory_type: str,
         summary: str,
         importance: int = 1,
+        ttl_days: int | None = None,
     ) -> None:
-        expires_at = datetime.now(UTC) + timedelta(days=self.memory_window_days)
+        expires_at = datetime.now(UTC) + timedelta(days=ttl_days or self.memory_window_days)
         payload = {
             "customer_id": str(customer_id),
             "memory_type": memory_type,
@@ -144,6 +145,35 @@ class SupabaseRepository:
         }
 
         def op() -> None:
+            self.client.table("user_memory").insert(payload).execute()
+
+        await to_thread.run_sync(op)
+
+    async def replace_memory(
+        self,
+        customer_id: UUID,
+        memory_type: str,
+        summary: str,
+        importance: int = 1,
+        ttl_days: int | None = None,
+    ) -> None:
+        expires_at = datetime.now(UTC) + timedelta(days=ttl_days or self.memory_window_days)
+        payload = {
+            "customer_id": str(customer_id),
+            "memory_type": memory_type,
+            "summary": summary,
+            "importance": importance,
+            "expires_at": expires_at.isoformat(),
+        }
+
+        def op() -> None:
+            (
+                self.client.table("user_memory")
+                .delete()
+                .eq("customer_id", str(customer_id))
+                .eq("memory_type", memory_type)
+                .execute()
+            )
             self.client.table("user_memory").insert(payload).execute()
 
         await to_thread.run_sync(op)
