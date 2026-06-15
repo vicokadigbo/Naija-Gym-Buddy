@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
+from src.core.logger import preview
 from src.dataclasses.customer import CustomerContext
 from src.db.repository import SupabaseRepository
 
@@ -20,6 +21,7 @@ class DietSuggestionTool:
         request_text: str,
         memory: list[dict[str, Any]],
         food_logs: list[dict[str, Any]],
+        runtime_context: str = "",
     ) -> dict[str, Any]:
         heavy_recent_meal = any(float(log.get("total_calories_estimate") or 0) >= 700 for log in food_logs)
         goal = context.fitness_goal or "general fitness"
@@ -45,7 +47,12 @@ class DietSuggestionTool:
             {
                 "customer_id": str(customer_id),
                 "tool_name": self.name,
-                "input_json": {"request_text": request_text, "memory_count": len(memory), "food_log_count": len(food_logs)},
+                "input_json": {
+                    "request_text": request_text,
+                    "memory_count": len(memory),
+                    "food_log_count": len(food_logs),
+                    "runtime_context": preview(runtime_context, 500),
+                },
                 "output_json": suggestion,
                 "status": "success",
             }

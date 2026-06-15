@@ -5,6 +5,7 @@ from typing import Any
 from uuid import UUID
 
 from src.core.config import Settings
+from src.core.logger import get_logger, preview
 from src.dataclasses.agent import AgentFinalResponse
 from src.dataclasses.customer import CustomerContext
 from src.db.repository import SupabaseRepository
@@ -15,6 +16,9 @@ from src.services.tool_router import ToolRouter
 from src.tools.calorie_estimation_tool import CalorieEstimationTool
 from src.tools.diet_suggestion_tool import DietSuggestionTool
 from src.tools.workout_rest_tool import WorkoutRestTool
+
+
+logger = get_logger(__name__)
 
 
 class AgentService:
@@ -30,17 +34,40 @@ class AgentService:
         self.workout_tool = WorkoutRestTool(repository)
 
     async def chat(self, customer_id: UUID | None, message: str) -> AgentFinalResponse:
+        logger.info(
+            "agent.chat.start customer_id=%s message=%s",
+            customer_id or "new_customer",
+            preview(message),
+        )
         customer = await self.customer_service.get_or_create_customer(customer_id)
+        logger.info("agent.customer.loaded customer_id=%s existing=%s", customer.customer_id, customer_id is not None)
         memory, recent_chats = await self.memory_service.load_context(customer.customer_id)
         context = self._format_runtime_context(memory, recent_chats)
+        logger.info(
+            "agent.context.loaded customer_id=%s memory_count=%s recent_chat_count=%s context_chars=%s",
+            customer.customer_id,
+            len(memory),
+            len(recent_chats),
+            len(context),
+        )
         decision = await self.router.adecide(message, context)
 
         await self.repository.save_chat_message(customer.customer_id, "user", message, decision.intent)
+        logger.info("agent.chat.user_saved customer_id=%s intent=%s", customer.customer_id, decision.intent)
 
         if decision.needs_more_info:
-            reply = decision.follow_up_question or "I am close, but I need one more detail from you. Can you share a little more?"
+            if not decision.follow_up_question:
+                raise RuntimeError("Routing model requested more information without a follow-up question.")
+            reply = decision.follow_up_question
             await self.repository.save_chat_message(customer.customer_id, "assistant", reply, decision.intent)
             await self.memory_service.remember_user_message(customer.customer_id, message, decision.intent)
+            logger.info(
+                "agent.chat.needs_more_info customer_id=%s intent=%s missing_fields=%s follow_up=%s",
+                customer.customer_id,
+                decision.intent,
+                decision.missing_fields or [],
+                preview(reply),
+            )
             return AgentFinalResponse(
                 customer_id=customer.customer_id,
                 reply=reply,
@@ -52,7 +79,18 @@ class AgentService:
 
         if decision.intent == "profile_update":
             return await self._handle_profile_update(customer, message, context)
-        if decision.tool_name == "calorie_estimation_tool":
+        tool_calls = decision.tool_calls or []
+        if len(tool_calls) > 1:
+            logger.info("agent.tools.multi.start customer_id=%s tool_calls=%s", customer.customer_id, len(tool_calls))
+            response = await self._handle_multiple_tools(
+                customer=customer,
+                tool_calls=tool_calls,
+                memory=memory,
+                context=context,
+                user_message=message,
+                intent=decision.intent,
+            )
+        elif decision.tool_name == "calorie_estimation_tool":
             raw_meal_text = self._tool_input_text(decision.tool_input, ("raw_meal_text", "request_text"), message)
             response = await self._handle_calorie_estimation(
                 customer.customer_id,
@@ -77,6 +115,13 @@ class AgentService:
 
         await self.repository.save_chat_message(customer.customer_id, "assistant", response.reply, response.intent)
         await self.memory_service.remember_user_message(customer.customer_id, message, response.intent)
+        logger.info(
+            "agent.chat.done customer_id=%s intent=%s tool_used=%s reply_chars=%s",
+            customer.customer_id,
+            response.intent,
+            response.tool_used,
+            len(response.reply),
+        )
         return response
 
     async def _handle_profile_update(
@@ -85,22 +130,18 @@ class AgentService:
         message: str,
         context: str,
     ) -> AgentFinalResponse:
-        try:
-            profile_updates = await self.llm_service.generate_profile_update(message, context)
-        except RuntimeError:
-            profile_updates = {}
-
+        profile_updates = await self.llm_service.generate_profile_update(message, context)
         updates = await self.customer_service.update_profile(customer, profile_updates)
-        if updates:
-            labels = ", ".join(key.replace("_", " ") for key in updates)
-            reply = f"Nice, I have updated your profile for: {labels}. I will use that when planning meals and training suggestions."
-        else:
-            reply = (
-                "I can tune your profile so my suggestions fit you better. Tell me things like your goal, "
-                "how many days you train, your experience level, diet preference, or whether you prefer home or gym workouts."
-            )
+        logger.info("agent.profile_update customer_id=%s update_keys=%s", customer.customer_id, list(updates.keys()))
+        reply = await self._generate_tool_reply(
+            user_message=message,
+            context=context,
+            tool_name="profile_update",
+            tool_result={"updates": updates},
+        )
         await self.repository.save_chat_message(customer.customer_id, "assistant", reply, "profile_update")
         await self.memory_service.remember_user_message(customer.customer_id, message, "profile_update")
+        logger.info("agent.profile_update.done customer_id=%s reply_chars=%s", customer.customer_id, len(reply))
         return AgentFinalResponse(
             customer_id=customer.customer_id,
             reply=reply,
@@ -117,14 +158,20 @@ class AgentService:
         context: str,
         user_message: str,
     ) -> AgentFinalResponse:
-        result = await self.calorie_tool.run(customer_id, raw_meal_text)
-        fallback_reply = self._fallback_calorie_reply(result)
+        logger.info("agent.tool.start tool=%s customer_id=%s meal=%s", self.calorie_tool.name, customer_id, preview(raw_meal_text))
+        result = await self.calorie_tool.run(customer_id, raw_meal_text, runtime_context=context)
+        logger.info(
+            "agent.tool.done tool=%s customer_id=%s calories=%s confidence=%s",
+            self.calorie_tool.name,
+            customer_id,
+            result.total_calories_estimate,
+            result.confidence,
+        )
         reply = await self._generate_tool_reply(
             user_message=user_message,
             context=context,
             tool_name=self.calorie_tool.name,
             tool_result=asdict(result),
-            fallback_reply=fallback_reply,
         )
         return AgentFinalResponse(
             customer_id=customer_id,
@@ -135,20 +182,6 @@ class AgentService:
             missing_fields=[],
         )
 
-    @staticmethod
-    def _fallback_calorie_reply(result: Any) -> str:
-        breakdown = "\n".join(
-            f"- {item.quantity} {item.name}: about {round(item.estimated_calories or 0)} calories"
-            for item in result.items
-        )
-        reply = (
-            f"Nice, I can work with that. Your meal is roughly {round(result.total_calories_estimate)} calories.\n\n"
-            f"Here is the quick breakdown:\n{breakdown}\n\n"
-            f"Macro-wise, that is about {result.protein_g}g protein, {result.carbs_g}g carbs, and {result.fat_g}g fat.\n\n"
-            f"Treat this as a {result.confidence}-confidence estimate because Nigerian meals can swing a lot with portion size, oil, and meat."
-        )
-        return reply
-
     async def _handle_diet_suggestion(
         self,
         customer: CustomerContext,
@@ -157,15 +190,28 @@ class AgentService:
         context: str,
         user_message: str,
     ) -> AgentFinalResponse:
+        logger.info("agent.tool.start tool=%s customer_id=%s request=%s", self.diet_tool.name, customer.customer_id, preview(request_text))
         food_logs = await self.repository.get_food_logs(customer.customer_id)
-        result = await self.diet_tool.run(customer.customer_id, customer, request_text, memory, food_logs)
-        fallback_reply = self._fallback_diet_reply(result)
+        result = await self.diet_tool.run(
+            customer.customer_id,
+            customer,
+            request_text,
+            memory,
+            food_logs,
+            runtime_context=context,
+        )
+        suggestion = result.get("suggestion", {})
+        logger.info(
+            "agent.tool.done tool=%s customer_id=%s suggested_meals=%s",
+            self.diet_tool.name,
+            customer.customer_id,
+            len(suggestion.get("suggested_meals", [])) if isinstance(suggestion, dict) else 0,
+        )
         reply = await self._generate_tool_reply(
             user_message=user_message,
             context=context,
             tool_name=self.diet_tool.name,
             tool_result=result,
-            fallback_reply=fallback_reply,
         )
         return AgentFinalResponse(
             customer_id=customer.customer_id,
@@ -176,16 +222,6 @@ class AgentService:
             missing_fields=[],
         )
 
-    @staticmethod
-    def _fallback_diet_reply(result: dict[str, Any]) -> str:
-        meals = "\n".join(f"- {meal}" for meal in result["suggestion"]["suggested_meals"])
-        reply = (
-            "Good question. Here are some Nigerian-friendly options that should feel realistic, not punishment food:\n"
-            f"{meals}\n\n"
-            f"Why this fits: {result['reasoning_summary']} Keep the portions sensible, add protein where you can, and do not go extreme."
-        )
-        return reply
-
     async def _handle_workout(
         self,
         customer: CustomerContext,
@@ -193,15 +229,27 @@ class AgentService:
         context: str,
         user_message: str,
     ) -> AgentFinalResponse:
+        logger.info("agent.tool.start tool=%s customer_id=%s request=%s", self.workout_tool.name, customer.customer_id, preview(request_text))
         workout_history = await self.repository.get_workout_logs(customer.customer_id)
-        result = await self.workout_tool.run(customer.customer_id, customer, request_text, workout_history)
-        fallback_reply = self._fallback_workout_reply(result)
+        result = await self.workout_tool.run(
+            customer.customer_id,
+            customer,
+            request_text,
+            workout_history,
+            runtime_context=context,
+        )
+        logger.info(
+            "agent.tool.done tool=%s customer_id=%s recommendation=%s exercises=%s",
+            self.workout_tool.name,
+            customer.customer_id,
+            result.recommendation_type,
+            len(result.exercises or []),
+        )
         reply = await self._generate_tool_reply(
             user_message=user_message,
             context=context,
             tool_name=self.workout_tool.name,
             tool_result=asdict(result),
-            fallback_reply=fallback_reply,
         )
         return AgentFinalResponse(
             customer_id=customer.customer_id,
@@ -212,17 +260,73 @@ class AgentService:
             missing_fields=[],
         )
 
-    @staticmethod
-    def _fallback_workout_reply(result: Any) -> str:
-        exercises = "\n".join(
-            f"- {exercise.name}: {exercise.sets or ''} sets {exercise.reps or ''}".strip()
-            for exercise in result.exercises or []
+    async def _handle_multiple_tools(
+        self,
+        customer: CustomerContext,
+        tool_calls: list[dict[str, Any]],
+        memory: list[dict],
+        context: str,
+        user_message: str,
+        intent: str,
+    ) -> AgentFinalResponse:
+        results: list[dict[str, Any]] = []
+
+        for call in tool_calls:
+            tool_name = call.get("tool_name")
+            tool_input = call.get("tool_input") if isinstance(call.get("tool_input"), dict) else {}
+            logger.info("agent.tools.multi.call_start customer_id=%s tool=%s", customer.customer_id, tool_name)
+
+            if tool_name == "calorie_estimation_tool":
+                raw_meal_text = self._tool_input_text(tool_input, ("raw_meal_text", "request_text"), user_message)
+                result = await self.calorie_tool.run(customer.customer_id, raw_meal_text, runtime_context=context)
+                results.append({"tool_name": tool_name, "result": asdict(result)})
+                logger.info("agent.tools.multi.call_done customer_id=%s tool=%s", customer.customer_id, tool_name)
+            elif tool_name == "diet_suggestion_tool":
+                request_text = self._tool_input_text(tool_input, ("request_text",), user_message)
+                food_logs = await self.repository.get_food_logs(customer.customer_id)
+                result = await self.diet_tool.run(
+                    customer.customer_id,
+                    customer,
+                    request_text,
+                    memory,
+                    food_logs,
+                    runtime_context=context,
+                )
+                results.append({"tool_name": tool_name, "result": result})
+                logger.info("agent.tools.multi.call_done customer_id=%s tool=%s", customer.customer_id, tool_name)
+            elif tool_name == "workout_rest_tool":
+                request_text = self._tool_input_text(tool_input, ("request_text",), user_message)
+                workout_history = await self.repository.get_workout_logs(customer.customer_id)
+                result = await self.workout_tool.run(
+                    customer.customer_id,
+                    customer,
+                    request_text,
+                    workout_history,
+                    runtime_context=context,
+                )
+                results.append({"tool_name": tool_name, "result": asdict(result)})
+                logger.info("agent.tools.multi.call_done customer_id=%s tool=%s", customer.customer_id, tool_name)
+
+        if not results:
+            logger.info("agent.tools.multi.empty customer_id=%s", customer.customer_id)
+            raise RuntimeError("Router returned multi-tool calls, but no supported tools could run.")
+
+        reply = await self._generate_tool_reply(
+            user_message=user_message,
+            context=context,
+            tool_name="multi_tool",
+            tool_result={"tool_results": results},
         )
-        if exercises:
-            reply = f"{result.summary}\n\nHere is a simple way to run it:\n{exercises}"
-        else:
-            reply = result.summary
-        return reply
+        tool_used = ", ".join(result["tool_name"] for result in results)
+        logger.info("agent.tools.multi.done customer_id=%s tools=%s", customer.customer_id, tool_used)
+        return AgentFinalResponse(
+            customer_id=customer.customer_id,
+            reply=reply,
+            intent=intent,
+            tool_used=tool_used,
+            needs_more_info=False,
+            missing_fields=[],
+        )
 
     async def _handle_general_chat(
         self,
@@ -230,13 +334,9 @@ class AgentService:
         message: str,
         context: str,
     ) -> AgentFinalResponse:
-        try:
-            reply = await self.llm_service.generate_reply(message, context)
-        except RuntimeError:
-            reply = (
-                "I am here with you. I can help with Nigerian meal calories, food choices, workouts, or rest planning. "
-                "What are we working on today?"
-            )
+        logger.info("agent.general_chat.start customer_id=%s", customer_id)
+        reply = await self.llm_service.generate_reply(message, context)
+        logger.info("agent.general_chat.done customer_id=%s reply_chars=%s", customer_id, len(reply))
         return AgentFinalResponse(
             customer_id=customer_id,
             reply=reply,
@@ -252,17 +352,13 @@ class AgentService:
         context: str,
         tool_name: str,
         tool_result: dict[str, Any],
-        fallback_reply: str,
     ) -> str:
-        try:
-            return await self.llm_service.generate_tool_response(
-                user_message=user_message,
-                context=context,
-                tool_name=tool_name,
-                tool_result=tool_result,
-            )
-        except RuntimeError:
-            return fallback_reply
+        return await self.llm_service.generate_tool_response(
+            user_message=user_message,
+            context=context,
+            tool_name=tool_name,
+            tool_result=tool_result,
+        )
 
     @staticmethod
     def _tool_input_text(tool_input: dict[str, Any] | None, keys: tuple[str, ...], default: str) -> str:

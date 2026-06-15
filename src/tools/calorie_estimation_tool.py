@@ -5,6 +5,7 @@ from dataclasses import asdict
 from typing import Any
 from uuid import UUID
 
+from src.core.logger import preview
 from src.dataclasses.food import CalorieEstimationInput, CalorieEstimationResult, FoodItem
 from src.db.repository import SupabaseRepository
 
@@ -35,7 +36,7 @@ class CalorieEstimationTool:
     def __init__(self, repository: SupabaseRepository) -> None:
         self.repository = repository
 
-    async def run(self, customer_id: UUID, raw_meal_text: str) -> CalorieEstimationResult:
+    async def run(self, customer_id: UUID, raw_meal_text: str, runtime_context: str = "") -> CalorieEstimationResult:
         items = parse_food_items(raw_meal_text)
         input_data = CalorieEstimationInput(customer_id=customer_id, raw_meal_text=raw_meal_text, items=items)
         result = await self._estimate(input_data)
@@ -64,7 +65,11 @@ class CalorieEstimationTool:
             {
                 "customer_id": str(customer_id),
                 "tool_name": self.name,
-                "input_json": {"raw_meal_text": raw_meal_text, "items": [asdict(item) for item in items]},
+                "input_json": {
+                    "raw_meal_text": raw_meal_text,
+                    "items": [asdict(item) for item in items],
+                    "runtime_context": preview(runtime_context, 500),
+                },
                 "output_json": output_json,
                 "status": "success",
             }

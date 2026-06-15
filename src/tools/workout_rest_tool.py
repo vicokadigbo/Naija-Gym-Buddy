@@ -5,6 +5,7 @@ from dataclasses import asdict
 from typing import Any
 from uuid import UUID
 
+from src.core.logger import preview
 from src.dataclasses.customer import CustomerContext
 from src.dataclasses.workout import WorkoutExercise, WorkoutRestInput, WorkoutRestResult
 from src.db.repository import SupabaseRepository
@@ -22,6 +23,7 @@ class WorkoutRestTool:
         context: CustomerContext,
         request_text: str,
         workout_history: list[dict[str, Any]],
+        runtime_context: str = "",
     ) -> WorkoutRestResult:
         input_data = WorkoutRestInput(
             customer_id=customer_id,
@@ -58,6 +60,7 @@ class WorkoutRestTool:
                     "days_per_week": input_data.days_per_week,
                     "energy_level": input_data.energy_level,
                     "soreness_level": input_data.soreness_level,
+                    "runtime_context": preview(runtime_context, 500),
                 },
                 "output_json": plan,
                 "status": "success",

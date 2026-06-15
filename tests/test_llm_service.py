@@ -1,4 +1,20 @@
-from src.services.llm_service import LLMService
+from src.services.llm_service import LLMService, _tool_response_prompt_name
+
+
+def test_build_general_chat_messages_include_general_chat_prompt() -> None:
+    messages = LLMService._build_messages(
+        user_message="How do I improve my squat?",
+        context="Recent conversation: user trains at a gym.",
+        system_prompt="You are Naija Gym Buddy.",
+        task_prompt="You are handling a fast conversational reply.",
+    )
+
+    assert messages[0]["role"] == "system"
+    assert "You are Naija Gym Buddy." in messages[0]["content"]
+    assert "You are handling a fast conversational reply." in messages[0]["content"]
+    assert "Recent conversation: user trains at a gym." in messages[0]["content"]
+    assert messages[1]["role"] == "user"
+    assert "How do I improve my squat?" in messages[1]["content"]
 
 
 def test_build_tool_messages_include_context_question_and_tool_result() -> None:
@@ -33,3 +49,20 @@ def test_build_profile_update_messages_include_context_and_yaml_prompt() -> None
     assert "Recent conversation: user wants more muscle." in messages[0]["content"]
     assert messages[1]["role"] == "user"
     assert "I think I would bulk for 2 months" in messages[1]["content"]
+
+
+def test_tool_response_prompt_name_matches_each_internal_tool() -> None:
+    assert _tool_response_prompt_name("profile_update") == "profile_update_response"
+    assert _tool_response_prompt_name("calorie_estimation_tool") == "calorie_estimation_response"
+    assert _tool_response_prompt_name("diet_suggestion_tool") == "diet_suggestion_response"
+    assert _tool_response_prompt_name("workout_rest_tool") == "workout_rest_response"
+    assert _tool_response_prompt_name("multi_tool") == "multi_tool_response"
+
+
+def test_tool_response_prompt_name_rejects_unknown_tool() -> None:
+    try:
+        _tool_response_prompt_name("unknown_tool")
+    except RuntimeError as exc:
+        assert "No response prompt configured" in str(exc)
+    else:
+        raise AssertionError("Expected RuntimeError for unknown tool prompt")

@@ -50,6 +50,20 @@ class FakeInvalidJSONLLMService:
         return "not json"
 
 
+class FakeMultiToolLLMService:
+    async def generate_router_decision(self, user_message: str, context: str = "") -> str:
+        return (
+            '{"intent":"diet_suggestion","needs_more_info":false,'
+            '"missing_fields":[],"follow_up_question":null,'
+            '"tool_name":"diet_suggestion_tool",'
+            '"tool_input":{"request_text":"What should I eat after this meal?"},'
+            '"tool_calls":['
+            '{"tool_name":"calorie_estimation_tool","tool_input":{"raw_meal_text":"2 wraps eba and egusi with beef"}},'
+            '{"tool_name":"diet_suggestion_tool","tool_input":{"request_text":"What should I eat after this meal?"}}'
+            "]}"
+        )
+
+
 def test_async_router_uses_llm_decision() -> None:
     decision = asyncio.run(ToolRouter(FakeLLMService()).adecide("Should I train today?"))
 
@@ -85,13 +99,35 @@ def test_llm_calorie_follow_up_can_resolve_tool_input_from_context() -> None:
     }
 
 
-def test_invalid_llm_intent_normalizes_to_general_chat() -> None:
-    decision = asyncio.run(ToolRouter(FakeInvalidIntentLLMService()).adecide("hello"))
+def test_llm_router_can_return_multiple_tool_calls() -> None:
+    decision = asyncio.run(
+        ToolRouter(FakeMultiToolLLMService()).adecide(
+            "I ate 2 wraps eba and egusi with beef. What should I eat later?"
+        )
+    )
 
-    assert decision.intent == "general_chat"
+    assert decision.intent == "diet_suggestion"
     assert decision.needs_more_info is False
-    assert decision.tool_name is None
-    assert decision.tool_input is None
+    assert decision.tool_name == "diet_suggestion_tool"
+    assert decision.tool_calls == [
+        {
+            "tool_name": "calorie_estimation_tool",
+            "tool_input": {"raw_meal_text": "2 wraps eba and egusi with beef"},
+        },
+        {
+            "tool_name": "diet_suggestion_tool",
+            "tool_input": {"request_text": "What should I eat after this meal?"},
+        },
+    ]
+
+
+def test_invalid_llm_intent_raises_routing_error() -> None:
+    try:
+        asyncio.run(ToolRouter(FakeInvalidIntentLLMService()).adecide("hello"))
+    except RuntimeError as exc:
+        assert "routing model" in str(exc).lower()
+    else:
+        raise AssertionError("Expected RuntimeError for invalid router intent")
 
 
 def test_invalid_llm_json_raises_routing_error() -> None:

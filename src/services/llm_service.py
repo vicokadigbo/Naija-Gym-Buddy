@@ -1,16 +1,16 @@
 from __future__ import annotations
 
 import json
-import logging
 from typing import Any
 
 from huggingface_hub import AsyncInferenceClient
 from huggingface_hub.errors import HfHubHTTPError, InferenceTimeoutError
 
 from src.core.config import Settings
+from src.core.logger import get_logger
 
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class LLMService:
@@ -19,10 +19,12 @@ class LLMService:
 
     async def generate_reply(self, user_message: str, context: str = "") -> str:
         token, model_id = self.settings.require_hugging_face()
+        logger.info("llm.general_chat.start model=%s message_chars=%s context_chars=%s", model_id, len(user_message), len(context))
         messages = self._build_messages(
             user_message=user_message,
             context=context,
             system_prompt=self.settings.get_prompt("system"),
+            task_prompt=self.settings.get_prompt("general_chat"),
         )
 
         try:
@@ -30,6 +32,8 @@ class LLMService:
                 token,
                 model_id,
                 messages,
+                max_tokens=350,
+                temperature=0.55,
             )
         except InferenceTimeoutError as exc:
             logger.warning("Hugging Face request timed out.")
@@ -42,10 +46,13 @@ class LLMService:
             logger.warning("Hugging Face request failed: %s", exc)
             raise RuntimeError(f"The language model request failed: {exc}") from exc
 
-        return self._parse_response(response)
+        reply = self._parse_response(response)
+        logger.info("llm.general_chat.done reply_chars=%s", len(reply))
+        return reply
 
     async def generate_router_decision(self, user_message: str, context: str = "") -> str:
         token, model_id = self.settings.require_hugging_face()
+        logger.info("llm.router.start model=%s message_chars=%s context_chars=%s", model_id, len(user_message), len(context))
         tool_router_prompt = self.settings.get_prompt("tool_router")
         messages = [
             {"role": "system", "content": f"{tool_router_prompt}\n\nContext:\n{context or 'No saved context yet.'}"},
@@ -71,10 +78,13 @@ class LLMService:
             logger.warning("Hugging Face router request failed: %s", exc)
             raise RuntimeError(f"The routing model request failed: {exc}") from exc
 
-        return self._parse_response(response)
+        reply = self._parse_response(response)
+        logger.info("llm.router.done response_chars=%s", len(reply))
+        return reply
 
     async def generate_profile_update(self, user_message: str, context: str = "") -> dict[str, Any]:
         token, model_id = self.settings.require_hugging_face()
+        logger.info("llm.profile_update.start model=%s message_chars=%s context_chars=%s", model_id, len(user_message), len(context))
         messages = self._build_profile_update_messages(
             user_message=user_message,
             context=context,
@@ -108,6 +118,7 @@ class LLMService:
         updates = payload.get("updates")
         if not isinstance(updates, dict):
             raise RuntimeError("The profile update model did not return an updates object.")
+        logger.info("llm.profile_update.done update_keys=%s", [key for key, value in updates.items() if value])
         return updates
 
     async def generate_tool_response(
@@ -118,13 +129,19 @@ class LLMService:
         tool_result: dict[str, Any],
     ) -> str:
         token, model_id = self.settings.require_hugging_face()
+        logger.info(
+            "llm.tool_response.start model=%s tool_name=%s result_keys=%s",
+            model_id,
+            tool_name,
+            list(tool_result.keys()),
+        )
         messages = self._build_tool_messages(
             user_message=user_message,
             context=context,
             tool_name=tool_name,
             tool_result=tool_result,
             system_prompt=self.settings.get_prompt("system"),
-            tool_response_prompt=self.settings.get_prompt("tool_response"),
+            tool_response_prompt=self.settings.get_prompt(_tool_response_prompt_name(tool_name)),
         )
 
         try:
@@ -146,7 +163,9 @@ class LLMService:
             logger.warning("Hugging Face tool response request failed: %s", exc)
             raise RuntimeError(f"The language model request failed while writing the tool response: {exc}") from exc
 
-        return self._parse_response(response)
+        reply = self._parse_response(response)
+        logger.info("llm.tool_response.done tool_name=%s reply_chars=%s", tool_name, len(reply))
+        return reply
 
     @staticmethod
     async def _chat_completion(
@@ -165,8 +184,13 @@ class LLMService:
         )
 
     @staticmethod
-    def _build_messages(user_message: str, context: str, system_prompt: str) -> list[dict[str, str]]:
-        system_content = f"{system_prompt}\n\nContext:\n{context or 'No saved context yet.'}"
+    def _build_messages(
+        user_message: str,
+        context: str,
+        system_prompt: str,
+        task_prompt: str,
+    ) -> list[dict[str, str]]:
+        system_content = f"{system_prompt}\n\n{task_prompt}\n\nContext:\n{context or 'No saved context yet.'}"
         return [
             {"role": "system", "content": system_content},
             {"role": "user", "content": user_message},
@@ -237,3 +261,17 @@ def _loads_json_object(text: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("Language model returned JSON that is not an object.")
     return payload
+
+
+def _tool_response_prompt_name(tool_name: str) -> str:
+    prompt_by_tool = {
+        "profile_update": "profile_update_response",
+        "calorie_estimation_tool": "calorie_estimation_response",
+        "diet_suggestion_tool": "diet_suggestion_response",
+        "workout_rest_tool": "workout_rest_response",
+        "multi_tool": "multi_tool_response",
+    }
+    prompt_name = prompt_by_tool.get(tool_name)
+    if prompt_name is None:
+        raise RuntimeError(f"No response prompt configured for tool: {tool_name}")
+    return prompt_name

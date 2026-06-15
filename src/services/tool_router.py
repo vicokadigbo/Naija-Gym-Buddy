@@ -1,12 +1,12 @@
 import json
-import logging
 from typing import Any
 
+from src.core.logger import get_logger
 from src.dataclasses.agent import AgentDecision
 from src.services.llm_service import LLMService
 
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 VALID_INTENTS = {
     "calorie_estimation",
@@ -28,9 +28,19 @@ class ToolRouter:
 
     async def adecide(self, message: str, context: str = "") -> AgentDecision:
         try:
+            logger.info("router.start message_chars=%s context_chars=%s", len(message), len(context))
             raw_decision = await self.llm_service.generate_router_decision(message, context)
             payload = _loads_json_object(raw_decision)
-            return self._decision_from_payload(payload, message)
+            decision = self._decision_from_payload(payload, message)
+            logger.info(
+                "router.decision intent=%s needs_more_info=%s tool_name=%s tool_calls=%s missing_fields=%s",
+                decision.intent,
+                decision.needs_more_info,
+                decision.tool_name,
+                len(decision.tool_calls or []),
+                decision.missing_fields or [],
+            )
+            return decision
         except (RuntimeError, TypeError, ValueError, json.JSONDecodeError) as exc:
             logger.warning("LLM tool routing failed: %s", exc)
             raise RuntimeError("The routing model could not produce a usable decision.") from exc
@@ -38,7 +48,7 @@ class ToolRouter:
     def _decision_from_payload(self, payload: dict[str, Any], message: str) -> AgentDecision:
         intent = payload.get("intent")
         if not isinstance(intent, str) or intent not in VALID_INTENTS:
-            intent = "general_chat"
+            raise ValueError(f"Router model returned unsupported intent: {intent}")
 
         needs_more_info = bool(payload.get("needs_more_info"))
         missing_fields = _string_list(payload.get("missing_fields"))
@@ -54,10 +64,17 @@ class ToolRouter:
         if needs_more_info:
             tool_name = None
 
+        tool_calls = _tool_calls(payload.get("tool_calls"), message)
+        if needs_more_info:
+            tool_calls = []
+
         if tool_name is None:
             tool_input = None
         elif tool_input is None:
             tool_input = {"request_text": message}
+
+        if not tool_calls and tool_name:
+            tool_calls = [{"tool_name": tool_name, "tool_input": tool_input or {"request_text": message}}]
 
         return AgentDecision(
             intent=intent,
@@ -66,6 +83,7 @@ class ToolRouter:
             tool_name=tool_name,
             tool_input=tool_input,
             missing_fields=missing_fields,
+            tool_calls=tool_calls,
         )
 
 
@@ -91,3 +109,29 @@ def _string_list(value: object) -> list[str]:
     if not isinstance(value, list):
         return []
     return [item for item in value if isinstance(item, str) and item.strip()]
+
+
+def _tool_calls(value: object, message: str) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+
+    calls: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+
+        tool_name = item.get("tool_name")
+        if tool_name not in TOOL_BY_INTENT.values():
+            intent = item.get("intent")
+            tool_name = TOOL_BY_INTENT.get(intent) if isinstance(intent, str) else None
+
+        if tool_name not in TOOL_BY_INTENT.values():
+            continue
+
+        tool_input = item.get("tool_input")
+        if not isinstance(tool_input, dict):
+            tool_input = {"request_text": message}
+
+        calls.append({"tool_name": tool_name, "tool_input": tool_input})
+
+    return calls
