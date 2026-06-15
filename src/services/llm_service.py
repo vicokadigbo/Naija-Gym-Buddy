@@ -82,6 +82,49 @@ class LLMService:
         logger.info("llm.router.done response_chars=%s", len(reply))
         return reply
 
+    async def generate_router_repair_decision(
+        self,
+        user_message: str,
+        context: str,
+        first_decision: dict[str, Any],
+    ) -> str:
+        token, model_id = self.settings.require_hugging_face()
+        logger.info("llm.router_repair.start model=%s message_chars=%s context_chars=%s", model_id, len(user_message), len(context))
+        repair_prompt = self.settings.get_prompt("route_repair")
+        messages = [
+            {"role": "system", "content": f"{repair_prompt}\n\nContext:\n{context or 'No saved context yet.'}"},
+            {
+                "role": "user",
+                "content": (
+                    f"Current user message:\n{user_message}\n\n"
+                    f"First router decision:\n{json.dumps(first_decision, ensure_ascii=False, default=str)}"
+                ),
+            },
+        ]
+
+        try:
+            response = await self._chat_completion(
+                token,
+                model_id,
+                messages,
+                max_tokens=350,
+                temperature=0.0,
+            )
+        except InferenceTimeoutError as exc:
+            logger.warning("Hugging Face router repair request timed out.")
+            raise RuntimeError("The routing repair model timed out. Please try again.") from exc
+        except HfHubHTTPError as exc:
+            detail = str(exc)[:300]
+            logger.warning("Hugging Face router repair returned an HTTP error: %s", detail)
+            raise RuntimeError(f"The routing repair model returned an error: {detail}") from exc
+        except Exception as exc:
+            logger.warning("Hugging Face router repair request failed: %s", exc)
+            raise RuntimeError(f"The routing repair model request failed: {exc}") from exc
+
+        reply = self._parse_response(response)
+        logger.info("llm.router_repair.done response_chars=%s", len(reply))
+        return reply
+
     async def generate_profile_update(self, user_message: str, context: str = "") -> dict[str, Any]:
         token, model_id = self.settings.require_hugging_face()
         logger.info("llm.profile_update.start model=%s message_chars=%s context_chars=%s", model_id, len(user_message), len(context))
@@ -270,6 +313,7 @@ def _tool_response_prompt_name(tool_name: str) -> str:
         "diet_suggestion_tool": "diet_suggestion_response",
         "workout_rest_tool": "workout_rest_response",
         "multi_tool": "multi_tool_response",
+        "web_search_tool": "web_search_response",
     }
     prompt_name = prompt_by_tool.get(tool_name)
     if prompt_name is None:

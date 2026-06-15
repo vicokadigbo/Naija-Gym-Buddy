@@ -96,16 +96,17 @@ class SupabaseRepository:
         cutoff = datetime.now(UTC) - timedelta(days=self.memory_window_days)
 
         def op() -> list[dict[str, Any]]:
-            return (
+            rows = (
                 self.client.table("chat_messages")
                 .select("role, content, intent, created_at")
                 .eq("customer_id", str(customer_id))
                 .gte("created_at", cutoff.isoformat())
-                .order("created_at", desc=False)
+                .order("created_at", desc=True)
                 .limit(30)
                 .execute()
                 .data
             )
+            return list(reversed(rows))
 
         return await to_thread.run_sync(op)
 

@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     supabase_anon_key: str | None = None
     hf_api_token: str | None = None
     hf_model_id: str = "Qwen/Qwen2.5-7B-Instruct"
+    tavily_api_key: str | None = None
     memory_window_days: int = Field(default=7, ge=1, le=30)
     prompt_yaml_path: str = "src/prompts/prompt.yaml"
 
@@ -43,6 +44,8 @@ class Settings(BaseSettings):
         path = Path(self.prompt_yaml_path)
         if not path.is_absolute():
             path = PROJECT_ROOT / path
+        if self.is_development:
+            _load_prompt_yaml.cache_clear()
         prompts = _load_prompt_yaml(str(path))
         prompt = prompts.get(prompt_name)
         if not prompt:

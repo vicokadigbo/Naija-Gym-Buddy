@@ -8,21 +8,37 @@ def test_settings_loads_prompt_by_name() -> None:
     router_prompt = settings.get_prompt("tool_router")
     profile_update_prompt = settings.get_prompt("profile_update")
     profile_update_response_prompt = settings.get_prompt("profile_update_response")
+    route_repair_prompt = settings.get_prompt("route_repair")
     general_chat_prompt = settings.get_prompt("general_chat")
     calorie_prompt = settings.get_prompt("calorie_estimation_response")
     diet_prompt = settings.get_prompt("diet_suggestion_response")
     workout_prompt = settings.get_prompt("workout_rest_response")
     multi_tool_prompt = settings.get_prompt("multi_tool_response")
+    web_search_prompt = settings.get_prompt("web_search_response")
 
     assert "Naija Gym Buddy" in system_prompt
     assert "routing brain" in router_prompt
     assert "normalized profile updates" in profile_update_prompt
     assert "fitness profile was updated" in profile_update_response_prompt
+    assert "audit and repair" in route_repair_prompt
     assert "fast conversational reply" in general_chat_prompt
     assert "calorie estimation tool" in calorie_prompt
     assert "diet suggestion tool" in diet_prompt
     assert "workout/rest tool" in workout_prompt
     assert "multiple internal fitness tools" in multi_tool_prompt
+    assert "web search results" in web_search_prompt
+
+
+def test_development_settings_reload_prompt_file_changes(tmp_path) -> None:
+    prompt_file = tmp_path / "prompt.yaml"
+    prompt_file.write_text("example:\n  content: |\n    first\n", encoding="utf-8")
+    settings = Settings(prompt_yaml_path=str(prompt_file), app_env="development")
+
+    assert settings.get_prompt("example") == "first"
+
+    prompt_file.write_text("example:\n  content: |\n    second\n", encoding="utf-8")
+
+    assert settings.get_prompt("example") == "second"
 
 
 def test_system_prompt_prioritizes_brief_contextual_recall_answers() -> None:
@@ -75,6 +91,26 @@ def test_router_prompt_accepts_common_meal_portions_and_combined_requests() -> N
     assert '"needs_more_info": false' in router_prompt
 
 
+def test_router_prompt_uses_web_search_only_as_fallback() -> None:
+    settings = Settings()
+
+    router_prompt = settings.get_prompt("tool_router")
+
+    assert "Use web_search_tool only when" in router_prompt
+    assert "Do not use web_search_tool for normal common-meal calorie estimates" in router_prompt
+    assert "specific packaged foods" in router_prompt
+    assert "supplements" in router_prompt
+    assert "Golden Penny noodles chicken flavor" in router_prompt
+    assert "one pack of Golden Penny Jollof noodles" in router_prompt
+    assert "3 packs" in router_prompt
+    assert "immediately previous packaged food/product question" in router_prompt
+    assert "not an older meal from context" in router_prompt
+    assert "Is creatine safe for muscle gain?" in router_prompt
+    assert "Find gyms near Lekki Phase 1" in router_prompt
+    assert '"Give me a beginner chest workout" -> workout_rest_suggestion, no web_search_tool' in router_prompt
+    assert '"I ate 1 plate of jollof rice with chicken" -> calorie_estimation, no web_search_tool' in router_prompt
+
+
 def test_profile_update_prompt_returns_normalized_updates_schema() -> None:
     settings = Settings()
 
@@ -92,7 +128,9 @@ def test_tool_response_prompts_are_specific_to_each_tool() -> None:
     calorie_prompt = settings.get_prompt("calorie_estimation_response")
     diet_prompt = settings.get_prompt("diet_suggestion_response")
     workout_prompt = settings.get_prompt("workout_rest_response")
+    web_search_prompt = settings.get_prompt("web_search_response")
 
     assert "total calories first" in calorie_prompt
     assert "Nigerian-friendly food advice" in diet_prompt
     assert "workout, rest, or how to train today" in workout_prompt
+    assert "Include source names and links" in web_search_prompt

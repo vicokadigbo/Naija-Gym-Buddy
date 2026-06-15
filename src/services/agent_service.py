@@ -15,6 +15,7 @@ from src.services.memory_service import MemoryService
 from src.services.tool_router import ToolRouter
 from src.tools.calorie_estimation_tool import CalorieEstimationTool
 from src.tools.diet_suggestion_tool import DietSuggestionTool
+from src.tools.web_search_tool import TavilySearchProvider, WebSearchTool
 from src.tools.workout_rest_tool import WorkoutRestTool
 
 
@@ -32,6 +33,7 @@ class AgentService:
         self.calorie_tool = CalorieEstimationTool(repository)
         self.diet_tool = DietSuggestionTool(repository)
         self.workout_tool = WorkoutRestTool(repository)
+        self.web_search_tool = WebSearchTool(repository, TavilySearchProvider(settings.tavily_api_key))
 
     async def chat(self, customer_id: UUID | None, message: str) -> AgentFinalResponse:
         logger.info(
@@ -110,6 +112,8 @@ class AgentService:
         elif decision.tool_name == "workout_rest_tool":
             request_text = self._tool_input_text(decision.tool_input, ("request_text",), message)
             response = await self._handle_workout(customer, request_text, context, user_message=message)
+        elif decision.tool_name == "web_search_tool":
+            response = await self._handle_web_search(customer, decision.tool_input or {}, context, user_message=message)
         else:
             response = await self._handle_general_chat(customer.customer_id, message, context)
 
@@ -306,6 +310,10 @@ class AgentService:
                 )
                 results.append({"tool_name": tool_name, "result": asdict(result)})
                 logger.info("agent.tools.multi.call_done customer_id=%s tool=%s", customer.customer_id, tool_name)
+            elif tool_name == "web_search_tool":
+                result = await self._run_web_search(customer, tool_input, context, user_message)
+                results.append({"tool_name": tool_name, "result": result})
+                logger.info("agent.tools.multi.call_done customer_id=%s tool=%s", customer.customer_id, tool_name)
 
         if not results:
             logger.info("agent.tools.multi.empty customer_id=%s", customer.customer_id)
@@ -317,6 +325,7 @@ class AgentService:
             tool_name="multi_tool",
             tool_result={"tool_results": results},
         )
+        await self._remember_web_search_answer(customer.customer_id, reply, results)
         tool_used = ", ".join(result["tool_name"] for result in results)
         logger.info("agent.tools.multi.done customer_id=%s tools=%s", customer.customer_id, tool_used)
         return AgentFinalResponse(
@@ -327,6 +336,68 @@ class AgentService:
             needs_more_info=False,
             missing_fields=[],
         )
+
+    async def _handle_web_search(
+        self,
+        customer: CustomerContext,
+        tool_input: dict[str, Any],
+        context: str,
+        user_message: str,
+    ) -> AgentFinalResponse:
+        result = await self._run_web_search(customer, tool_input, context, user_message)
+        reply = await self._generate_tool_reply(
+            user_message=user_message,
+            context=context,
+            tool_name=self.web_search_tool.name,
+            tool_result=result,
+        )
+        await self._remember_web_search_answer(
+            customer.customer_id,
+            reply,
+            [{"tool_name": self.web_search_tool.name, "result": result}],
+        )
+        return AgentFinalResponse(
+            customer_id=customer.customer_id,
+            reply=reply,
+            intent="general_chat",
+            tool_used=self.web_search_tool.name,
+            needs_more_info=False,
+            missing_fields=[],
+        )
+
+    async def _run_web_search(
+        self,
+        customer: CustomerContext,
+        tool_input: dict[str, Any],
+        context: str,
+        user_message: str,
+    ) -> dict[str, Any]:
+        query = self._tool_input_text(tool_input, ("query", "request_text"), user_message)
+        reason = self._tool_input_text(tool_input, ("reason",), "External information may be needed.")
+        freshness_required = bool(tool_input.get("freshness_required"))
+        max_results = tool_input.get("max_results")
+        preferred_sources = tool_input.get("preferred_sources")
+        if not isinstance(preferred_sources, list):
+            preferred_sources = None
+
+        logger.info("agent.tool.start tool=%s customer_id=%s query=%s", self.web_search_tool.name, customer.customer_id, preview(query))
+        result = await self.web_search_tool.run(
+            customer_id=customer.customer_id,
+            query=query,
+            reason=reason,
+            freshness_required=freshness_required,
+            max_results=max_results if isinstance(max_results, int) else None,
+            preferred_sources=[item for item in preferred_sources if isinstance(item, str)] if preferred_sources else None,
+            runtime_context=context,
+        )
+        logger.info(
+            "agent.tool.done tool=%s customer_id=%s status=%s results=%s",
+            self.web_search_tool.name,
+            customer.customer_id,
+            result.get("status"),
+            len(result.get("results", [])),
+        )
+        return result
 
     async def _handle_general_chat(
         self,
@@ -358,6 +429,33 @@ class AgentService:
             context=context,
             tool_name=tool_name,
             tool_result=tool_result,
+        )
+
+    async def _remember_web_search_answer(
+        self,
+        customer_id: UUID,
+        final_answer: str,
+        tool_results: list[dict[str, Any]],
+    ) -> None:
+        source_urls: list[str] = []
+        for item in tool_results:
+            if item.get("tool_name") != self.web_search_tool.name:
+                continue
+            result = item.get("result")
+            if not isinstance(result, dict):
+                continue
+            for search_result in result.get("results", []):
+                if isinstance(search_result, dict) and search_result.get("url"):
+                    source_urls.append(str(search_result["url"]))
+
+        if not source_urls:
+            return
+
+        await self.repository.save_memory(
+            customer_id,
+            "web_search_answer",
+            f"Web answer: {preview(final_answer, 240)} Sources: {', '.join(source_urls[:5])}",
+            2,
         )
 
     @staticmethod

@@ -20,6 +20,7 @@ TOOL_BY_INTENT = {
     "diet_suggestion": "diet_suggestion_tool",
     "workout_rest_suggestion": "workout_rest_tool",
 }
+VALID_TOOL_NAMES = set(TOOL_BY_INTENT.values()) | {"web_search_tool"}
 
 
 class ToolRouter:
@@ -32,6 +33,10 @@ class ToolRouter:
             raw_decision = await self.llm_service.generate_router_decision(message, context)
             payload = _loads_json_object(raw_decision)
             decision = self._decision_from_payload(payload, message)
+            if decision.needs_more_info:
+                repaired = await self._try_repair_decision(message, context, payload)
+                if repaired is not None:
+                    decision = repaired
             logger.info(
                 "router.decision intent=%s needs_more_info=%s tool_name=%s tool_calls=%s missing_fields=%s",
                 decision.intent,
@@ -44,6 +49,33 @@ class ToolRouter:
         except (RuntimeError, TypeError, ValueError, json.JSONDecodeError) as exc:
             logger.warning("LLM tool routing failed: %s", exc)
             raise RuntimeError("The routing model could not produce a usable decision.") from exc
+
+    async def _try_repair_decision(
+        self,
+        message: str,
+        context: str,
+        first_payload: dict[str, Any],
+    ) -> AgentDecision | None:
+        repair = getattr(self.llm_service, "generate_router_repair_decision", None)
+        if repair is None:
+            return None
+
+        try:
+            raw_repair = await repair(message, context, first_payload)
+            repaired_payload = _loads_json_object(raw_repair)
+            repaired_decision = self._decision_from_payload(repaired_payload, message)
+        except (RuntimeError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            logger.warning("LLM tool routing repair failed: %s", exc)
+            return None
+
+        if repaired_payload != first_payload:
+            logger.info(
+                "router.repair.applied intent=%s needs_more_info=%s tool_name=%s",
+                repaired_decision.intent,
+                repaired_decision.needs_more_info,
+                repaired_decision.tool_name,
+            )
+        return repaired_decision
 
     def _decision_from_payload(self, payload: dict[str, Any], message: str) -> AgentDecision:
         intent = payload.get("intent")
@@ -60,7 +92,10 @@ class ToolRouter:
         if not isinstance(tool_input, dict):
             tool_input = None
 
+        payload_tool_name = payload.get("tool_name")
         tool_name = TOOL_BY_INTENT.get(intent)
+        if tool_name is None and payload_tool_name in VALID_TOOL_NAMES:
+            tool_name = str(payload_tool_name)
         if needs_more_info:
             tool_name = None
 
@@ -121,11 +156,11 @@ def _tool_calls(value: object, message: str) -> list[dict[str, Any]]:
             continue
 
         tool_name = item.get("tool_name")
-        if tool_name not in TOOL_BY_INTENT.values():
+        if tool_name not in VALID_TOOL_NAMES:
             intent = item.get("intent")
             tool_name = TOOL_BY_INTENT.get(intent) if isinstance(intent, str) else None
 
-        if tool_name not in TOOL_BY_INTENT.values():
+        if tool_name not in VALID_TOOL_NAMES:
             continue
 
         tool_input = item.get("tool_input")

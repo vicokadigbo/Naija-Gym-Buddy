@@ -57,6 +57,7 @@ def test_tool_response_prompt_name_matches_each_internal_tool() -> None:
     assert _tool_response_prompt_name("diet_suggestion_tool") == "diet_suggestion_response"
     assert _tool_response_prompt_name("workout_rest_tool") == "workout_rest_response"
     assert _tool_response_prompt_name("multi_tool") == "multi_tool_response"
+    assert _tool_response_prompt_name("web_search_tool") == "web_search_response"
 
 
 def test_tool_response_prompt_name_rejects_unknown_tool() -> None:

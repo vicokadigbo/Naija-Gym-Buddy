@@ -64,6 +64,49 @@ class FakeMultiToolLLMService:
         )
 
 
+class FakeWebSearchLLMService:
+    async def generate_router_decision(self, user_message: str, context: str = "") -> str:
+        return (
+            '{"intent":"general_chat","needs_more_info":false,'
+            '"missing_fields":[],"follow_up_question":null,'
+            '"tool_name":"web_search_tool",'
+            '"tool_input":{"query":"creatine safety muscle gain reputable source",'
+            '"reason":"Supplement question needs external evidence","freshness_required":true},'
+            '"tool_calls":[{"tool_name":"web_search_tool","tool_input":{'
+            '"query":"creatine safety muscle gain reputable source",'
+            '"reason":"Supplement question needs external evidence","freshness_required":true}}]}'
+        )
+
+
+class FakeRepairPackagedFoodLLMService:
+    async def generate_router_decision(self, user_message: str, context: str = "") -> str:
+        return (
+            '{"intent":"calorie_estimation","needs_more_info":true,'
+            '"missing_fields":["portion_size"],'
+            '"follow_up_question":"What is the portion size of the jollof rice and is the chicken skin-on or skinless?",'
+            '"tool_name":null,"tool_input":null,"tool_calls":[]}'
+        )
+
+    async def generate_router_repair_decision(
+        self,
+        user_message: str,
+        context: str,
+        first_decision: dict,
+    ) -> str:
+        return (
+            '{"intent":"general_chat","needs_more_info":false,'
+            '"missing_fields":[],"follow_up_question":null,'
+            '"tool_name":"web_search_tool",'
+            '"tool_input":{"query":"Golden Penny Jollof noodles calories nutrition facts Nigeria 3 packs",'
+            '"reason":"User is asking about a specific packaged food and provided a usable quantity in follow-up.",'
+            '"freshness_required":false,"max_results":5},'
+            '"tool_calls":[{"tool_name":"web_search_tool","tool_input":{'
+            '"query":"Golden Penny Jollof noodles calories nutrition facts Nigeria 3 packs",'
+            '"reason":"User is asking about a specific packaged food and provided a usable quantity in follow-up.",'
+            '"freshness_required":false,"max_results":5}}]}'
+        )
+
+
 def test_async_router_uses_llm_decision() -> None:
     decision = asyncio.run(ToolRouter(FakeLLMService()).adecide("Should I train today?"))
 
@@ -119,6 +162,49 @@ def test_llm_router_can_return_multiple_tool_calls() -> None:
             "tool_input": {"request_text": "What should I eat after this meal?"},
         },
     ]
+
+
+def test_llm_router_can_return_web_search_tool_call() -> None:
+    decision = asyncio.run(ToolRouter(FakeWebSearchLLMService()).adecide("Is creatine safe?"))
+
+    assert decision.intent == "general_chat"
+    assert decision.needs_more_info is False
+    assert decision.tool_name == "web_search_tool"
+    assert decision.tool_input == {
+        "query": "creatine safety muscle gain reputable source",
+        "reason": "Supplement question needs external evidence",
+        "freshness_required": True,
+    }
+    assert decision.tool_calls == [
+        {
+            "tool_name": "web_search_tool",
+            "tool_input": {
+                "query": "creatine safety muscle gain reputable source",
+                "reason": "Supplement question needs external evidence",
+                "freshness_required": True,
+            },
+        }
+    ]
+
+
+def test_llm_router_repairs_stale_packaged_food_follow_up() -> None:
+    context = (
+        "Recent conversation:\n"
+        "user: How many calories are in one pack of Golden Penny Jollof noodles, and is it okay for cutting?\n"
+        "assistant: Could you please specify the portion size of the Golden Penny Jollof noodles?"
+    )
+
+    decision = asyncio.run(ToolRouter(FakeRepairPackagedFoodLLMService()).adecide("3 packs", context))
+
+    assert decision.intent == "general_chat"
+    assert decision.needs_more_info is False
+    assert decision.tool_name == "web_search_tool"
+    assert decision.tool_input == {
+        "query": "Golden Penny Jollof noodles calories nutrition facts Nigeria 3 packs",
+        "reason": "User is asking about a specific packaged food and provided a usable quantity in follow-up.",
+        "freshness_required": False,
+        "max_results": 5,
+    }
 
 
 def test_invalid_llm_intent_raises_routing_error() -> None:
