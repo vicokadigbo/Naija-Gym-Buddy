@@ -42,19 +42,20 @@ class CalorieEstimationTool:
         result = await self._estimate(input_data)
         output_json = _result_to_json(result)
 
-        await self.repository.save_food_log(
-            {
-                "customer_id": str(customer_id),
-                "raw_meal_text": raw_meal_text,
-                "parsed_items": [asdict(item) for item in result.items],
-                "total_calories_estimate": result.total_calories_estimate,
-                "protein_g": result.protein_g,
-                "carbs_g": result.carbs_g,
-                "fat_g": result.fat_g,
-                "confidence": result.confidence,
-                "estimate_notes": result.notes,
-            }
-        )
+        if result.items:
+            await self.repository.save_food_log(
+                {
+                    "customer_id": str(customer_id),
+                    "raw_meal_text": raw_meal_text,
+                    "parsed_items": [asdict(item) for item in result.items],
+                    "total_calories_estimate": result.total_calories_estimate,
+                    "protein_g": result.protein_g,
+                    "carbs_g": result.carbs_g,
+                    "fat_g": result.fat_g,
+                    "confidence": result.confidence,
+                    "estimate_notes": result.notes,
+                }
+            )
         await self.repository.save_tool_call(
             {
                 "customer_id": str(customer_id),

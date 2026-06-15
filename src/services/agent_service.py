@@ -100,7 +100,7 @@ class AgentService:
         elif decision.tool_name == "calorie_estimation_tool":
             raw_meal_text = self._tool_input_text(decision.tool_input, ("raw_meal_text", "request_text"), message)
             response = await self._handle_calorie_estimation(
-                customer.customer_id,
+                customer,
                 raw_meal_text,
                 context,
                 user_message=message,
@@ -162,11 +162,12 @@ class AgentService:
 
     async def _handle_calorie_estimation(
         self,
-        customer_id: UUID,
+        customer: CustomerContext,
         raw_meal_text: str,
         context: str,
         user_message: str,
     ) -> AgentFinalResponse:
+        customer_id = customer.customer_id
         logger.info("agent.tool.start tool=%s customer_id=%s meal=%s", self.calorie_tool.name, customer_id, preview(raw_meal_text))
         result = await self.calorie_tool.run(customer_id, raw_meal_text, runtime_context=context)
         logger.info(
@@ -176,6 +177,19 @@ class AgentService:
             result.total_calories_estimate,
             result.confidence,
         )
+        if _calorie_result_needs_web_fallback(asdict(result)):
+            logger.info(
+                "agent.tool.fallback_to_web_search customer_id=%s reason=low_confidence_calorie_result meal=%s",
+                customer_id,
+                preview(raw_meal_text),
+            )
+            return await self._handle_web_search(
+                customer=customer,
+                tool_input=_web_search_input_for_calorie_fallback(raw_meal_text, user_message),
+                context=context,
+                user_message=user_message,
+            )
+
         reply = await self._generate_tool_reply(
             user_message=user_message,
             context=context,
@@ -291,8 +305,23 @@ class AgentService:
             if tool_name == "calorie_estimation_tool":
                 raw_meal_text = self._tool_input_text(tool_input, ("raw_meal_text", "request_text"), user_message)
                 result = await self.calorie_tool.run(customer.customer_id, raw_meal_text, runtime_context=context)
-                results.append({"tool_name": tool_name, "result": asdict(result)})
-                await self.memory_service.remember_calorie_estimate(customer.customer_id, raw_meal_text, result)
+                calorie_result = asdict(result)
+                if _calorie_result_needs_web_fallback(calorie_result):
+                    logger.info(
+                        "agent.tools.multi.fallback_to_web_search customer_id=%s meal=%s",
+                        customer.customer_id,
+                        preview(raw_meal_text),
+                    )
+                    web_result = await self._run_web_search(
+                        customer,
+                        _web_search_input_for_calorie_fallback(raw_meal_text, user_message),
+                        context,
+                        user_message,
+                    )
+                    results.append({"tool_name": self.web_search_tool.name, "result": web_result})
+                else:
+                    results.append({"tool_name": tool_name, "result": calorie_result})
+                    await self.memory_service.remember_calorie_estimate(customer.customer_id, raw_meal_text, result)
                 logger.info("agent.tools.multi.call_done customer_id=%s tool=%s", customer.customer_id, tool_name)
             elif tool_name == "diet_suggestion_tool":
                 request_text = self._tool_input_text(tool_input, ("request_text",), user_message)
@@ -508,3 +537,22 @@ class AgentService:
 
 def final_response_to_dict(response: AgentFinalResponse) -> dict:
     return asdict(response)
+
+
+def _calorie_result_needs_web_fallback(result: dict[str, Any]) -> bool:
+    return (
+        str(result.get("confidence") or "").lower() == "low"
+        and float(result.get("total_calories_estimate") or 0) <= 0
+        and not result.get("items")
+    )
+
+
+def _web_search_input_for_calorie_fallback(raw_meal_text: str, user_message: str) -> dict[str, Any]:
+    query_text = raw_meal_text if raw_meal_text.strip() else user_message
+    return {
+        "query": f"{query_text} calories nutrition facts",
+        "reason": "Internal calorie estimation returned low confidence with no matched food items.",
+        "freshness_required": False,
+        "max_results": 5,
+        "preferred_sources": ["official product page", "nutrition database", "reputable retailer"],
+    }

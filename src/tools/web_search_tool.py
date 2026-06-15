@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 from uuid import UUID
@@ -14,6 +15,8 @@ logger = get_logger(__name__)
 
 _CACHE_TTL = timedelta(hours=1)
 _SEARCH_CACHE: dict[str, tuple[datetime, dict[str, Any]]] = {}
+_HIGH_CONFIDENCE_SCORE = 0.75
+_MEDIUM_CONFIDENCE_SCORE = 0.45
 
 
 class SearchProvider(Protocol):
@@ -100,13 +103,14 @@ class WebSearchTool:
         try:
             logger.info("web_search.start query=%s max_results=%s", preview(clean_query), result_limit)
             provider_results = await self.provider.search(clean_query, result_limit, preferred_sources)
-            normalized_results = [
-                _normalize_provider_result(result) for result in provider_results if isinstance(result, dict)
-            ]
+            normalized_results = _rank_results(
+                [_normalize_provider_result(result) for result in provider_results if isinstance(result, dict)]
+            )
             output = {
                 "status": "success",
                 "query": clean_query,
                 "results": normalized_results[:result_limit],
+                "source_quality": _source_quality_summary(normalized_results[:result_limit]),
                 "error": None,
             }
             _SEARCH_CACHE[cache_key] = (datetime.now(UTC), output)
@@ -125,7 +129,13 @@ class WebSearchTool:
             return output
         except Exception as exc:
             error = str(exc)[:300]
-            output = {"status": "failed", "query": clean_query, "results": [], "error": error}
+            output = {
+                "status": "failed",
+                "query": clean_query,
+                "results": [],
+                "source_quality": {"overall": "low", "notes": "Search failed; no sources were verified."},
+                "error": error,
+            }
             await self._save_tool_call(
                 customer_id=customer_id,
                 query=clean_query,
@@ -173,15 +183,21 @@ class WebSearchTool:
         )
 
 
-def _normalize_provider_result(result: dict[str, Any]) -> dict[str, str | None]:
+def _normalize_provider_result(result: dict[str, Any]) -> dict[str, Any]:
     url = _clean_text(result.get("url"))
     title = _clean_text(result.get("title")) or url
     snippet = _clean_text(result.get("content") or result.get("snippet"))
+    source = _source_from_url(url)
+    provider_score = _normalize_score(result.get("score", result.get("provider_score")))
+    quality, quality_reason = _confidence_from_score(provider_score)
     return {
         "title": title,
         "url": url,
         "snippet": snippet,
-        "source": _source_from_url(url),
+        "source": source,
+        "provider_score": provider_score,
+        "source_quality": quality,
+        "source_quality_reason": quality_reason,
         "published_date": _clean_text(result.get("published_date") or result.get("publishedDate")) or None,
     }
 
@@ -196,6 +212,55 @@ def _source_from_url(url: str) -> str | None:
     without_scheme = url.split("://", 1)[-1]
     host = without_scheme.split("/", 1)[0]
     return host.removeprefix("www.") or None
+
+
+def _normalize_score(value: object) -> float | None:
+    try:
+        score = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if score < 0:
+        return 0.0
+    if score > 1:
+        return 1.0
+    return round(score, 4)
+
+
+def _confidence_from_score(score: float | None) -> tuple[str, str]:
+    if score is None:
+        return "unknown", "Tavily did not return a confidence score for this result."
+    if score >= _HIGH_CONFIDENCE_SCORE:
+        return "high", f"Tavily returned a high relevance score ({score:.2f})."
+    if score >= _MEDIUM_CONFIDENCE_SCORE:
+        return "medium", f"Tavily returned a moderate relevance score ({score:.2f})."
+    return "low", f"Tavily returned a low relevance score ({score:.2f})."
+
+
+def _rank_results(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        results,
+        key=lambda result: (
+            result.get("provider_score") is None,
+            -(result.get("provider_score") or 0.0),
+        ),
+    )
+
+
+def _source_quality_summary(results: list[dict[str, Any]]) -> dict[str, str]:
+    if not results:
+        return {"overall": "low", "notes": "No search results were returned."}
+
+    scores = [result.get("provider_score") for result in results if isinstance(result.get("provider_score"), float)]
+    if not scores:
+        return {"overall": "unknown", "notes": "Tavily did not return confidence scores for these results."}
+
+    top_score = max(scores)
+    average_score = sum(scores) / len(scores)
+    if top_score >= _HIGH_CONFIDENCE_SCORE and average_score >= _MEDIUM_CONFIDENCE_SCORE:
+        return {"overall": "high", "notes": "Tavily returned strong relevance scores for the top results."}
+    if top_score >= _MEDIUM_CONFIDENCE_SCORE:
+        return {"overall": "medium", "notes": "Tavily returned usable relevance scores, but the answer should stay cautious."}
+    return {"overall": "low", "notes": "Tavily returned low relevance scores; avoid sounding certain."}
 
 
 def _max_results(value: int | None) -> int:
@@ -221,8 +286,17 @@ def _cached_result(cache_key: str) -> dict[str, Any] | None:
 
 
 def _apply_preferred_sources(query: str, preferred_sources: list[str] | None) -> str:
-    sources = [source.strip() for source in preferred_sources or [] if source.strip()]
+    sources = [_clean_domain(source) for source in preferred_sources or [] if _clean_domain(source)]
     if not sources:
         return query
     source_query = " OR ".join(f"site:{source}" for source in sources)
     return f"{query} {source_query}"
+
+
+def _clean_domain(value: str) -> str | None:
+    text = value.strip().lower()
+    text = text.removeprefix("https://").removeprefix("http://").removeprefix("www.")
+    text = text.split("/", 1)[0]
+    if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", text):
+        return None
+    return text

@@ -102,6 +102,8 @@ def test_router_prompt_uses_web_search_only_as_fallback() -> None:
     assert "supplements" in router_prompt
     assert "Golden Penny noodles chicken flavor" in router_prompt
     assert "one pack of Golden Penny Jollof noodles" in router_prompt
+    assert "one pack of Indomitables noodles" in router_prompt
+    assert 'Never ask "What is the portion size of one pack?"' in router_prompt
     assert "3 packs" in router_prompt
     assert "immediately previous packaged food/product question" in router_prompt
     assert "not an older meal from context" in router_prompt
@@ -131,6 +133,10 @@ def test_tool_response_prompts_are_specific_to_each_tool() -> None:
     web_search_prompt = settings.get_prompt("web_search_response")
 
     assert "total calories first" in calorie_prompt
+    assert "Always respect the tool confidence field" in calorie_prompt
     assert "Nigerian-friendly food advice" in diet_prompt
     assert "workout, rest, or how to train today" in workout_prompt
     assert "Include source names and links" in web_search_prompt
+    assert "Tavily-derived provider_score, source_quality, and source_quality_reason" in web_search_prompt
+    assert "not a hardcoded source whitelist" in web_search_prompt
+    assert "marketplace or retailer pages" in web_search_prompt
