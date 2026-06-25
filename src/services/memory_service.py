@@ -127,12 +127,14 @@ class MemoryService:
         customer_id: UUID,
         request_text: str,
         result: object,
+        final_answer: str | None = None,
     ) -> None:
         payload = _object_payload(result)
+        answer_summary = final_answer or payload.get("summary")
         summary = (
             f"Request={_clean_summary(request_text, 100)}; "
             f"recommendation={_clean_summary(payload.get('recommendation_type'), 40)}; "
-            f"summary={_clean_summary(payload.get('summary'), 140)}"
+            f"summary={_clean_summary(answer_summary, 140)}"
         )
         await self.repository.save_memory(customer_id, "workout_rest_suggestion", summary, 2)
 

@@ -289,7 +289,8 @@ class AgentService:
             tool_name=self.workout_tool.name,
             tool_result=asdict(result),
         )
-        await self.memory_service.remember_workout_suggestion(customer.customer_id, request_text, result)
+        await self._save_generated_workout_plan(customer, result, reply)
+        await self.memory_service.remember_workout_suggestion(customer.customer_id, request_text, result, reply)
         return AgentFinalResponse(
             customer_id=customer.customer_id,
             reply=reply,
@@ -378,6 +379,7 @@ class AgentService:
             tool_name="multi_tool",
             tool_result={"tool_results": results},
         )
+        await self._save_multi_tool_workout_plans(customer, results, reply)
         await self._remember_web_search_answer(customer.customer_id, reply, results)
         tool_used = ", ".join(result["tool_name"] for result in results)
         logger.info("agent.tools.multi.done customer_id=%s tools=%s", customer.customer_id, tool_used)
@@ -389,6 +391,53 @@ class AgentService:
             needs_more_info=False,
             missing_fields=[],
         )
+
+    async def _save_generated_workout_plan(
+        self,
+        customer: CustomerContext,
+        result: object,
+        reply: str,
+    ) -> None:
+        payload = asdict(result) if hasattr(result, "__dataclass_fields__") else {}
+        await self.repository.save_workout_plan(
+            {
+                "customer_id": str(customer.customer_id),
+                "goal": payload.get("goal") or customer.fitness_goal,
+                "days_per_week": payload.get("days_per_week") or customer.workout_days_per_week or 3,
+                "experience_level": payload.get("experience_level") or customer.experience_level,
+                "plan": {
+                    "source": "llm_generated",
+                    "reply": reply,
+                    "tool_context": payload,
+                },
+            }
+        )
+
+    async def _save_multi_tool_workout_plans(
+        self,
+        customer: CustomerContext,
+        results: list[dict[str, Any]],
+        reply: str,
+    ) -> None:
+        for result in results:
+            if result.get("tool_name") != self.workout_tool.name:
+                continue
+            tool_result = result.get("result")
+            if not isinstance(tool_result, dict):
+                continue
+            await self.repository.save_workout_plan(
+                {
+                    "customer_id": str(customer.customer_id),
+                    "goal": tool_result.get("goal") or customer.fitness_goal,
+                    "days_per_week": tool_result.get("days_per_week") or customer.workout_days_per_week or 3,
+                    "experience_level": tool_result.get("experience_level") or customer.experience_level,
+                    "plan": {
+                        "source": "llm_generated_multi_tool",
+                        "reply": reply,
+                        "tool_context": tool_result,
+                    },
+                }
+            )
 
     async def _handle_web_search(
         self,

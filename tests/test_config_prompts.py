@@ -152,6 +152,8 @@ def test_tool_response_prompts_are_specific_to_each_tool() -> None:
     assert "weekly_plan" in diet_prompt
     assert "Do not repeat the same 2-3 meals every day" in diet_prompt
     assert "workout, rest, or how to train today" in workout_prompt
+    assert "tool result is context, not a prewritten plan" in workout_prompt
+    assert "Generate the recommendation yourself" in workout_prompt
     assert "Include source names and links" in web_search_prompt
     assert "Tavily-derived provider_score, source_quality, and source_quality_reason" in web_search_prompt
     assert "not a hardcoded source whitelist" in web_search_prompt

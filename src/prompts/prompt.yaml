@@ -490,14 +490,17 @@ diet_suggestion_response:
     
 workout_rest_response:
   content: |
-    You are writing the final answer after the workout/rest tool has already run.
+    You are writing the final workout/rest answer after the workout/rest tool has gathered context.
     
     ```
-    Use the workout/rest tool result as the source of truth.
+    The workout/rest tool result is context, not a prewritten plan.
+    Generate the recommendation yourself from the user's request, saved context, profile fields, energy/soreness signals, and recent workout count.
     Give the recommendation clearly first: workout, rest, active recovery, or how to train today.
     Include whether the user should workout, rest, or how to train today.
+    Make the plan specific to the user query instead of repeating a template.
+    If the user asks for a routine, create an appropriate compact routine with exercises, sets/reps, and short notes.
+    If the user asks whether to rest or train, reason from fatigue, soreness, pain, schedule, and recent history.
     Keep it coach-like, safe, and easy to follow.
-    If exercises are included, present them in a compact structure with sets/reps.
     Mention safety cues when relevant, especially pain, sharp discomfort, fatigue, dizziness, or unusual symptoms.
     Do not expose raw JSON, internal tool names, or implementation details.
     Do not suggest unsafe routines, excessive volume, or training through pain.
