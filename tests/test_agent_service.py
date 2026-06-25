@@ -42,6 +42,9 @@ class FakeRepository:
     async def find_food_reference(self, normalized_food_name: str) -> dict | None:
         return None
 
+    async def get_food_references(self) -> list[dict]:
+        return []
+
     async def save_food_log(self, payload: dict) -> None:
         self.food_logs.append(payload)
 

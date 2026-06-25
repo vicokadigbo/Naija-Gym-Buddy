@@ -1,5 +1,9 @@
-from src.services.llm_service import LLMService, _tool_response_prompt_name
 from src.core.config import Settings
+from src.services.llm_service import (
+    LLMService,
+    _parse_google_ai_studio_response,
+    _tool_response_prompt_name,
+)
 
 
 def test_build_general_chat_messages_include_general_chat_prompt() -> None:
@@ -79,3 +83,55 @@ def test_llm_service_reuses_hugging_face_client_for_same_token() -> None:
 
     assert first is second
     assert third is not first
+
+
+def test_require_llm_defaults_to_hugging_face_when_token_exists() -> None:
+    settings = Settings(hf_api_token="hf-token", google_ai_studio_api_key="google-key")
+
+    assert settings.require_llm() == ("huggingface", "hf-token", "Qwen/Qwen2.5-7B-Instruct")
+
+
+def test_require_llm_uses_google_ai_studio_when_selected() -> None:
+    settings = Settings(
+        llm_provider="google_ai_studio",
+        google_ai_studio_api_key="google-key",
+        google_ai_studio_model_id="gemini-test-model",
+    )
+
+    assert settings.require_llm() == ("google_ai_studio", "google-key", "gemini-test-model")
+
+
+def test_require_llm_accepts_gemini_aliases() -> None:
+    settings = Settings(
+        llm_provider="gemini",
+        GEMINI_API_KEY="gemini-key",
+        GEMINI_MODEL_ID="gemini-alias-model",
+    )
+
+    assert settings.require_llm() == ("google_ai_studio", "gemini-key", "gemini-alias-model")
+
+
+def test_google_ai_studio_payload_preserves_system_and_user_parts() -> None:
+    payload = LLMService._build_google_ai_studio_payload(
+        messages=[
+            {"role": "system", "content": "System prompt"},
+            {"role": "user", "content": "User question"},
+        ],
+        model_id="gemini-test-model",
+        max_tokens=123,
+        temperature=0.25,
+    )
+
+    assert payload == {
+        "model": "gemini-test-model",
+        "input": "User question",
+        "generation_config": {
+            "temperature": 0.25,
+            "max_output_tokens": 123,
+        },
+        "system_instruction": "System prompt",
+    }
+
+
+def test_google_ai_studio_response_parser_reads_output_text() -> None:
+    assert _parse_google_ai_studio_response({"output_text": "  Hello from Gemini  "}) == "Hello from Gemini"

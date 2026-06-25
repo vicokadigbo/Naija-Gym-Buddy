@@ -4,13 +4,41 @@ from src.tools.calorie_estimation_tool import extract_quantity, parse_food_items
 from src.tools.calorie_estimation_tool import CalorieEstimationTool
 
 
+DB_FOOD_REFERENCE_ROWS = [
+    {
+        "normalized_food_name": "eba",
+        "aliases": ["garri swallow"],
+        "calories_estimate": 200,
+        "protein_g": 1,
+        "carbs_g": 48,
+        "fat_g": 0,
+    },
+    {
+        "normalized_food_name": "egusi soup",
+        "aliases": ["egusi"],
+        "calories_estimate": 350,
+        "protein_g": 15,
+        "carbs_g": 12,
+        "fat_g": 25,
+    },
+    {
+        "normalized_food_name": "beef",
+        "aliases": ["meat"],
+        "calories_estimate": 90,
+        "protein_g": 10,
+        "carbs_g": 0,
+        "fat_g": 5,
+    },
+]
+
+
 class FakeRepository:
     def __init__(self) -> None:
         self.tool_calls: list[dict] = []
         self.food_logs: list[dict] = []
 
-    async def find_food_reference(self, normalized_food_name: str) -> dict | None:
-        return None
+    async def get_food_references(self) -> list[dict]:
+        return DB_FOOD_REFERENCE_ROWS
 
     async def save_food_log(self, payload: dict) -> None:
         self.food_logs.append(payload)
@@ -23,7 +51,10 @@ class FakeRepository:
 
 
 def test_parse_complete_nigerian_meal_items() -> None:
-    items = parse_food_items("I ate 2 wraps of eba, 1 medium bowl of egusi, and 2 pieces of beef.")
+    items = parse_food_items(
+        "I ate 2 wraps of eba, 1 medium bowl of egusi, and 2 pieces of beef.",
+        DB_FOOD_REFERENCE_ROWS,
+    )
     names = {item.name for item in items}
 
     assert "eba" in names
@@ -52,6 +83,7 @@ def test_calorie_tool_persists_runtime_context_snapshot() -> None:
     assert repository.tool_calls
     assert "user is bulking" in repository.tool_calls[0]["input_json"]["runtime_context"]
     assert repository.food_logs
+    assert repository.food_logs[0]["total_calories_estimate"] == 840
 
 
 def test_calorie_tool_does_not_persist_empty_low_confidence_food_log() -> None:

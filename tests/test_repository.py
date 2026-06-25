@@ -77,6 +77,31 @@ class FakeMemoryClient:
         return FakeMemoryQuery(self)
 
 
+class FakeFoodReferenceQuery:
+    def __init__(self, data):
+        self.data = data
+        self.eq_calls = []
+
+    def select(self, *_args, **_kwargs):
+        return self
+
+    def eq(self, column, value):
+        self.eq_calls.append({"column": column, "value": value})
+        return self
+
+    def execute(self):
+        return FakeResponse(self.data)
+
+
+class FakeFoodReferenceClient:
+    def __init__(self, data):
+        self.query = FakeFoodReferenceQuery(data)
+
+    def table(self, name):
+        assert name == "food_reference_cache"
+        return self.query
+
+
 def test_get_recent_chat_messages_fetches_latest_then_returns_chronological_order() -> None:
     newest_first_rows = [
         {"role": "assistant", "content": "latest", "created_at": "2026-01-03T00:00:00Z"},
@@ -110,3 +135,14 @@ def test_replace_memory_deletes_existing_type_before_insert() -> None:
     assert client.operations[4]["payload"]["memory_type"] == "profile_note"
     assert client.operations[4]["payload"]["importance"] == 5
     assert client.operations[4]["payload"]["summary"] == "Updated profile: fitness_goal=build muscle"
+
+
+def test_get_food_references_fetches_nigerian_food_cache() -> None:
+    data = [{"normalized_food_name": "eba", "calories_estimate": 200}]
+    client = FakeFoodReferenceClient(data)
+    repository = SupabaseRepository(client, memory_window_days=7)
+
+    rows = asyncio.run(repository.get_food_references())
+
+    assert rows == data
+    assert client.query.eq_calls == [{"column": "country_context", "value": "Nigeria"}]
