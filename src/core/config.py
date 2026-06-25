@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlparse
 
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -48,6 +49,11 @@ class Settings(BaseSettings):
         if not self.supabase_service_role_key:
             raise RuntimeError("SUPABASE_SERVICE_ROLE_KEY is required for database access.")
         url = self.supabase_url.rstrip("/")
+        parsed_url = urlparse(url)
+        if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+            raise RuntimeError(
+                "SUPABASE_URL must be a full project URL like https://PROJECT_REF.supabase.co"
+            )
         if "/rest/v1" in url:
             raise RuntimeError("SUPABASE_URL should be the project URL, not the REST URL. Use https://PROJECT_REF.supabase.co")
         return url, self.supabase_service_role_key

@@ -41,6 +41,20 @@ def test_development_settings_reload_prompt_file_changes(tmp_path) -> None:
     assert settings.get_prompt("example") == "second"
 
 
+def test_supabase_url_requires_full_project_url() -> None:
+    settings = Settings(
+        supabase_url="PROJECT_REF.supabase.co",
+        supabase_service_role_key="service-role-key",
+    )
+
+    try:
+        settings.require_supabase()
+    except RuntimeError as exc:
+        assert "SUPABASE_URL must be a full project URL" in str(exc)
+    else:
+        raise AssertionError("Expected malformed SUPABASE_URL to raise RuntimeError")
+
+
 def test_system_prompt_prioritizes_brief_contextual_recall_answers() -> None:
     settings = Settings()
 

@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, status
+from httpx import RequestError
 from postgrest.exceptions import APIError
 
 from src.core.config import Settings, get_settings
@@ -38,6 +39,12 @@ async def chat_with_agent(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Supabase request failed: {exc.message}",
+        ) from exc
+    except RequestError as exc:
+        logger.warning("route.agent.chat.supabase_network_error customer_id=%s error=%s", request.customer_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Supabase network request failed. Check SUPABASE_URL and your internet connection.",
         ) from exc
 
     logger.info(

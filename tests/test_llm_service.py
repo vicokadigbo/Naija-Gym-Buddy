@@ -86,7 +86,11 @@ def test_llm_service_reuses_hugging_face_client_for_same_token() -> None:
 
 
 def test_require_llm_defaults_to_hugging_face_when_token_exists() -> None:
-    settings = Settings(hf_api_token="hf-token", google_ai_studio_api_key="google-key")
+    settings = Settings(
+        llm_provider="auto",
+        hf_api_token="hf-token",
+        google_ai_studio_api_key="google-key",
+    )
 
     assert settings.require_llm() == ("huggingface", "hf-token", "Qwen/Qwen2.5-7B-Instruct")
 
@@ -135,3 +139,40 @@ def test_google_ai_studio_payload_preserves_system_and_user_parts() -> None:
 
 def test_google_ai_studio_response_parser_reads_output_text() -> None:
     assert _parse_google_ai_studio_response({"output_text": "  Hello from Gemini  "}) == "Hello from Gemini"
+
+
+def test_google_ai_studio_response_parser_reads_interaction_steps() -> None:
+    payload = {
+        "id": "v1_example",
+        "status": "completed",
+        "steps": [
+            {"type": "thought", "signature": "hidden"},
+            {
+                "type": "model_output",
+                "content": [
+                    {"type": "text", "text": "Hello"},
+                    {"type": "text", "text": "from Interactions"},
+                ],
+            },
+        ],
+        "object": "interaction",
+        "model": "gemini-3.1-flash-lite",
+    }
+
+    assert _parse_google_ai_studio_response(payload) == "Hello\nfrom Interactions"
+
+
+def test_google_ai_studio_response_parser_keeps_generate_content_compatibility() -> None:
+    payload = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"text": "Hello from generateContent"},
+                    ]
+                }
+            }
+        ]
+    }
+
+    assert _parse_google_ai_studio_response(payload) == "Hello from generateContent"

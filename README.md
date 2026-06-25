@@ -5,7 +5,7 @@ Backend/API-only MVP for a Nigerian-aware AI fitness assistant.
 ## Setup
 
 1. Create `.env` from `.env.example`.
-2. Fill in Supabase and Hugging Face values.
+2. Fill in Supabase and LLM provider values.
 3. Install dependencies.
 
 ```bash
@@ -46,11 +46,19 @@ SUPABASE_URL=
 SUPABASE_SERVICE_ROLE_KEY=
 SUPABASE_ANON_KEY=
 
+LLM_PROVIDER=auto
 HF_API_TOKEN=
 HF_MODEL_ID=Qwen/Qwen2.5-7B-Instruct
+GOOGLE_AI_STUDIO_API_KEY=
+GOOGLE_AI_STUDIO_MODEL_ID=gemini-3.5-flash
 
 MEMORY_WINDOW_DAYS=7
 ```
+
+`LLM_PROVIDER=auto` keeps Hugging Face when `HF_API_TOKEN` is present, otherwise it uses Google AI
+Studio when `GOOGLE_AI_STUDIO_API_KEY` is present. To force Google AI Studio while both keys exist,
+set `LLM_PROVIDER=google_ai_studio`. `GEMINI_API_KEY` and `GEMINI_MODEL_ID` are also accepted as
+aliases.
 
 Do not commit `.env`.
 

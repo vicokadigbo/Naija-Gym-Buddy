@@ -374,7 +374,7 @@ render_empty_state()
 render_chat_history()
 
 prompt = st.chat_input(
-    "Ask me anything: food calories, workout form, rest days, or what to eat next..."
+    "  Ask me anything: food calories, workout form, rest days, or what to eat next..."
 )
 
 if prompt:

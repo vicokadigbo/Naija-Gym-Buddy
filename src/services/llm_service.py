@@ -460,16 +460,42 @@ def _parse_google_ai_studio_response(payload: dict[str, Any]) -> str:
     if isinstance(output_text, str) and output_text.strip():
         return output_text.strip()
 
+    steps = payload.get("steps")
+    if isinstance(steps, list):
+        for step in reversed(steps):
+            if not isinstance(step, dict) or step.get("type") != "model_output":
+                continue
+            text = _join_google_text_parts(step.get("content"))
+            if text:
+                return text
+
     candidates = payload.get("candidates")
     if isinstance(candidates, list) and candidates:
         parts = candidates[0].get("content", {}).get("parts", [])
-        text = "\n".join(
-            part.get("text", "") for part in parts if isinstance(part, dict)
-        ).strip()
+        text = _join_google_text_parts(parts)
         if text:
             return text
 
-    raise RuntimeError("Google AI Studio returned an unexpected response.")
+    status = payload.get("status")
+    keys = ", ".join(sorted(str(key) for key in payload.keys()))
+    detail = f"status={status}, keys={keys}" if keys else f"status={status}"
+    raise RuntimeError(f"Google AI Studio returned no text output ({detail}).")
+
+
+def _join_google_text_parts(parts: object) -> str:
+    if isinstance(parts, str):
+        return parts.strip()
+    if not isinstance(parts, list):
+        return ""
+
+    text_parts: list[str] = []
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        text = part.get("text")
+        if isinstance(text, str) and text.strip():
+            text_parts.append(text.strip())
+    return "\n".join(text_parts).strip()
 
 
 def _provider_label(provider: str) -> str:
