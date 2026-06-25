@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,13 +13,30 @@ class Settings(BaseSettings):
     supabase_url: str | None = None
     supabase_service_role_key: str | None = None
     supabase_anon_key: str | None = None
+    llm_provider: str = "auto"
     hf_api_token: str | None = None
     hf_model_id: str = "Qwen/Qwen2.5-7B-Instruct"
+    google_ai_studio_api_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "GOOGLE_AI_STUDIO_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+        ),
+    )
+    google_ai_studio_model_id: str = Field(
+        default="gemini-3.5-flash",
+        validation_alias=AliasChoices("GOOGLE_AI_STUDIO_MODEL_ID", "GEMINI_MODEL_ID"),
+    )
     tavily_api_key: str | None = None
     memory_window_days: int = Field(default=7, ge=1, le=30)
     prompt_yaml_path: str = "src/prompts/prompt.yaml"
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        populate_by_name=True,
+    )
 
     @property
     def is_development(self) -> bool:
@@ -39,6 +56,29 @@ class Settings(BaseSettings):
         if not self.hf_api_token:
             raise RuntimeError("HF_API_TOKEN is required for Hugging Face LLM calls.")
         return self.hf_api_token, self.hf_model_id
+
+    def require_llm(self) -> tuple[str, str, str]:
+        provider = self.llm_provider.strip().lower().replace("-", "_")
+        if provider == "auto":
+            if self.hf_api_token:
+                provider = "huggingface"
+            elif self.google_ai_studio_api_key:
+                provider = "google_ai_studio"
+            else:
+                raise RuntimeError("Configure HF_API_TOKEN or GOOGLE_AI_STUDIO_API_KEY for LLM calls.")
+
+        if provider in {"huggingface", "hf"}:
+            token, model_id = self.require_hugging_face()
+            return "huggingface", token, model_id
+
+        if provider in {"google_ai_studio", "google", "gemini", "ai_studio"}:
+            if not self.google_ai_studio_api_key:
+                raise RuntimeError(
+                    "GOOGLE_AI_STUDIO_API_KEY or GEMINI_API_KEY is required for Google AI Studio LLM calls."
+                )
+            return "google_ai_studio", self.google_ai_studio_api_key, self.google_ai_studio_model_id
+
+        raise RuntimeError("LLM_PROVIDER must be one of: auto, huggingface, google_ai_studio.")
 
     def get_prompt(self, prompt_name: str) -> str:
         path = Path(self.prompt_yaml_path)

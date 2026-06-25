@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import httpx
 from huggingface_hub import AsyncInferenceClient
 from huggingface_hub.errors import HfHubHTTPError, InferenceTimeoutError
 
@@ -20,8 +21,15 @@ class LLMService:
         self._client_token: str | None = None
 
     async def generate_reply(self, user_message: str, context: str = "") -> str:
-        token, model_id = self.settings.require_hugging_face()
-        logger.info("llm.general_chat.start model=%s message_chars=%s context_chars=%s", model_id, len(user_message), len(context))
+        provider, api_key, model_id = self.settings.require_llm()
+        provider_label = _provider_label(provider)
+        logger.info(
+            "llm.general_chat.start provider=%s model=%s message_chars=%s context_chars=%s",
+            provider,
+            model_id,
+            len(user_message),
+            len(context),
+        )
         messages = self._build_messages(
             user_message=user_message,
             context=context,
@@ -31,21 +39,29 @@ class LLMService:
 
         try:
             response = await self._chat_completion(
-                token,
+                provider,
+                api_key,
                 model_id,
                 messages,
                 max_tokens=350,
                 temperature=0.55,
             )
         except InferenceTimeoutError as exc:
-            logger.warning("Hugging Face request timed out.")
+            logger.warning("%s request timed out.", provider_label)
             raise RuntimeError("The language model timed out. Please try again.") from exc
         except HfHubHTTPError as exc:
             detail = str(exc)[:300]
-            logger.warning("Hugging Face returned an HTTP error: %s", detail)
+            logger.warning("%s returned an HTTP error: %s", provider_label, detail)
+            raise RuntimeError(f"The language model service returned an error: {detail}") from exc
+        except httpx.TimeoutException as exc:
+            logger.warning("%s request timed out.", provider_label)
+            raise RuntimeError("The language model timed out. Please try again.") from exc
+        except httpx.HTTPStatusError as exc:
+            detail = _http_error_detail(exc)
+            logger.warning("%s returned an HTTP error: %s", provider_label, detail)
             raise RuntimeError(f"The language model service returned an error: {detail}") from exc
         except Exception as exc:
-            logger.warning("Hugging Face request failed: %s", exc)
+            logger.warning("%s request failed: %s", provider_label, exc)
             raise RuntimeError(f"The language model request failed: {exc}") from exc
 
         reply = self._parse_response(response)
@@ -53,8 +69,15 @@ class LLMService:
         return reply
 
     async def generate_router_decision(self, user_message: str, context: str = "") -> str:
-        token, model_id = self.settings.require_hugging_face()
-        logger.info("llm.router.start model=%s message_chars=%s context_chars=%s", model_id, len(user_message), len(context))
+        provider, api_key, model_id = self.settings.require_llm()
+        provider_label = _provider_label(provider)
+        logger.info(
+            "llm.router.start provider=%s model=%s message_chars=%s context_chars=%s",
+            provider,
+            model_id,
+            len(user_message),
+            len(context),
+        )
         tool_router_prompt = self.settings.get_prompt("tool_router")
         messages = [
             {"role": "system", "content": f"{tool_router_prompt}\n\nContext:\n{context or 'No saved context yet.'}"},
@@ -63,21 +86,29 @@ class LLMService:
 
         try:
             response = await self._chat_completion(
-                token,
+                provider,
+                api_key,
                 model_id,
                 messages,
                 max_tokens=300,
                 temperature=0.0,
             )
         except InferenceTimeoutError as exc:
-            logger.warning("Hugging Face router request timed out.")
+            logger.warning("%s router request timed out.", provider_label)
             raise RuntimeError("The routing model timed out. Please try again.") from exc
         except HfHubHTTPError as exc:
             detail = str(exc)[:300]
-            logger.warning("Hugging Face router returned an HTTP error: %s", detail)
+            logger.warning("%s router returned an HTTP error: %s", provider_label, detail)
+            raise RuntimeError(f"The routing model returned an error: {detail}") from exc
+        except httpx.TimeoutException as exc:
+            logger.warning("%s router request timed out.", provider_label)
+            raise RuntimeError("The routing model timed out. Please try again.") from exc
+        except httpx.HTTPStatusError as exc:
+            detail = _http_error_detail(exc)
+            logger.warning("%s router returned an HTTP error: %s", provider_label, detail)
             raise RuntimeError(f"The routing model returned an error: {detail}") from exc
         except Exception as exc:
-            logger.warning("Hugging Face router request failed: %s", exc)
+            logger.warning("%s router request failed: %s", provider_label, exc)
             raise RuntimeError(f"The routing model request failed: {exc}") from exc
 
         reply = self._parse_response(response)
@@ -90,8 +121,15 @@ class LLMService:
         context: str,
         first_decision: dict[str, Any],
     ) -> str:
-        token, model_id = self.settings.require_hugging_face()
-        logger.info("llm.router_repair.start model=%s message_chars=%s context_chars=%s", model_id, len(user_message), len(context))
+        provider, api_key, model_id = self.settings.require_llm()
+        provider_label = _provider_label(provider)
+        logger.info(
+            "llm.router_repair.start provider=%s model=%s message_chars=%s context_chars=%s",
+            provider,
+            model_id,
+            len(user_message),
+            len(context),
+        )
         repair_prompt = self.settings.get_prompt("route_repair")
         messages = [
             {"role": "system", "content": f"{repair_prompt}\n\nContext:\n{context or 'No saved context yet.'}"},
@@ -106,21 +144,29 @@ class LLMService:
 
         try:
             response = await self._chat_completion(
-                token,
+                provider,
+                api_key,
                 model_id,
                 messages,
                 max_tokens=300,
                 temperature=0.0,
             )
         except InferenceTimeoutError as exc:
-            logger.warning("Hugging Face router repair request timed out.")
+            logger.warning("%s router repair request timed out.", provider_label)
             raise RuntimeError("The routing repair model timed out. Please try again.") from exc
         except HfHubHTTPError as exc:
             detail = str(exc)[:300]
-            logger.warning("Hugging Face router repair returned an HTTP error: %s", detail)
+            logger.warning("%s router repair returned an HTTP error: %s", provider_label, detail)
+            raise RuntimeError(f"The routing repair model returned an error: {detail}") from exc
+        except httpx.TimeoutException as exc:
+            logger.warning("%s router repair request timed out.", provider_label)
+            raise RuntimeError("The routing repair model timed out. Please try again.") from exc
+        except httpx.HTTPStatusError as exc:
+            detail = _http_error_detail(exc)
+            logger.warning("%s router repair returned an HTTP error: %s", provider_label, detail)
             raise RuntimeError(f"The routing repair model returned an error: {detail}") from exc
         except Exception as exc:
-            logger.warning("Hugging Face router repair request failed: %s", exc)
+            logger.warning("%s router repair request failed: %s", provider_label, exc)
             raise RuntimeError(f"The routing repair model request failed: {exc}") from exc
 
         reply = self._parse_response(response)
@@ -128,8 +174,15 @@ class LLMService:
         return reply
 
     async def generate_profile_update(self, user_message: str, context: str = "") -> dict[str, Any]:
-        token, model_id = self.settings.require_hugging_face()
-        logger.info("llm.profile_update.start model=%s message_chars=%s context_chars=%s", model_id, len(user_message), len(context))
+        provider, api_key, model_id = self.settings.require_llm()
+        provider_label = _provider_label(provider)
+        logger.info(
+            "llm.profile_update.start provider=%s model=%s message_chars=%s context_chars=%s",
+            provider,
+            model_id,
+            len(user_message),
+            len(context),
+        )
         messages = self._build_profile_update_messages(
             user_message=user_message,
             context=context,
@@ -138,21 +191,29 @@ class LLMService:
 
         try:
             response = await self._chat_completion(
-                token,
+                provider,
+                api_key,
                 model_id,
                 messages,
                 max_tokens=240,
                 temperature=0.0,
             )
         except InferenceTimeoutError as exc:
-            logger.warning("Hugging Face profile update request timed out.")
+            logger.warning("%s profile update request timed out.", provider_label)
             raise RuntimeError("The profile update model timed out. Please try again.") from exc
         except HfHubHTTPError as exc:
             detail = str(exc)[:300]
-            logger.warning("Hugging Face profile update returned an HTTP error: %s", detail)
+            logger.warning("%s profile update returned an HTTP error: %s", provider_label, detail)
+            raise RuntimeError(f"The profile update model returned an error: {detail}") from exc
+        except httpx.TimeoutException as exc:
+            logger.warning("%s profile update request timed out.", provider_label)
+            raise RuntimeError("The profile update model timed out. Please try again.") from exc
+        except httpx.HTTPStatusError as exc:
+            detail = _http_error_detail(exc)
+            logger.warning("%s profile update returned an HTTP error: %s", provider_label, detail)
             raise RuntimeError(f"The profile update model returned an error: {detail}") from exc
         except Exception as exc:
-            logger.warning("Hugging Face profile update request failed: %s", exc)
+            logger.warning("%s profile update request failed: %s", provider_label, exc)
             raise RuntimeError(f"The profile update model request failed: {exc}") from exc
 
         try:
@@ -173,9 +234,11 @@ class LLMService:
         tool_name: str,
         tool_result: dict[str, Any],
     ) -> str:
-        token, model_id = self.settings.require_hugging_face()
+        provider, api_key, model_id = self.settings.require_llm()
+        provider_label = _provider_label(provider)
         logger.info(
-            "llm.tool_response.start model=%s tool_name=%s result_keys=%s",
+            "llm.tool_response.start provider=%s model=%s tool_name=%s result_keys=%s",
+            provider,
             model_id,
             tool_name,
             list(tool_result.keys()),
@@ -191,21 +254,29 @@ class LLMService:
 
         try:
             response = await self._chat_completion(
-                token,
+                provider,
+                api_key,
                 model_id,
                 messages,
                 max_tokens=500,
                 temperature=0.55,
             )
         except InferenceTimeoutError as exc:
-            logger.warning("Hugging Face tool response request timed out.")
+            logger.warning("%s tool response request timed out.", provider_label)
             raise RuntimeError("The language model timed out while writing the tool response.") from exc
         except HfHubHTTPError as exc:
             detail = str(exc)[:300]
-            logger.warning("Hugging Face tool response returned an HTTP error: %s", detail)
+            logger.warning("%s tool response returned an HTTP error: %s", provider_label, detail)
+            raise RuntimeError(f"The language model returned an error while writing the tool response: {detail}") from exc
+        except httpx.TimeoutException as exc:
+            logger.warning("%s tool response request timed out.", provider_label)
+            raise RuntimeError("The language model timed out while writing the tool response.") from exc
+        except httpx.HTTPStatusError as exc:
+            detail = _http_error_detail(exc)
+            logger.warning("%s tool response returned an HTTP error: %s", provider_label, detail)
             raise RuntimeError(f"The language model returned an error while writing the tool response: {detail}") from exc
         except Exception as exc:
-            logger.warning("Hugging Face tool response request failed: %s", exc)
+            logger.warning("%s tool response request failed: %s", provider_label, exc)
             raise RuntimeError(f"The language model request failed while writing the tool response: {exc}") from exc
 
         reply = self._parse_response(response)
@@ -214,25 +285,93 @@ class LLMService:
 
     async def _chat_completion(
         self,
-        token: str,
+        provider: str,
+        api_key: str,
         model_id: str,
         messages: list[dict[str, str]],
         max_tokens: int = 500,
         temperature: float = 0.7,
     ) -> object:
-        client = self._get_client(token)
-        return await client.chat_completion(
-            model=model_id,
-            messages=messages,
-            max_tokens=max_tokens,
-            temperature=temperature,
-        )
+        if provider == "huggingface":
+            client = self._get_client(api_key)
+            return await client.chat_completion(
+                model=model_id,
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
+        if provider == "google_ai_studio":
+            return await self._google_ai_studio_completion(
+                api_key,
+                model_id,
+                messages,
+                max_tokens,
+                temperature,
+            )
+        raise RuntimeError(f"Unsupported LLM provider: {provider}")
 
     def _get_client(self, token: str) -> AsyncInferenceClient:
         if self._client is None or self._client_token != token:
             self._client = AsyncInferenceClient(provider="auto", api_key=token, timeout=30)
             self._client_token = token
         return self._client
+
+    async def _google_ai_studio_completion(
+        self,
+        api_key: str,
+        model_id: str,
+        messages: list[dict[str, str]],
+        max_tokens: int,
+        temperature: float,
+    ) -> str:
+        request_body = self._build_google_ai_studio_payload(
+            messages,
+            model_id,
+            max_tokens,
+            temperature,
+        )
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                "https://generativelanguage.googleapis.com/v1beta/interactions",
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json=request_body,
+            )
+            response.raise_for_status()
+        return _parse_google_ai_studio_response(response.json())
+
+    @staticmethod
+    def _build_google_ai_studio_payload(
+        messages: list[dict[str, str]],
+        model_id: str,
+        max_tokens: int,
+        temperature: float,
+    ) -> dict[str, Any]:
+        system_parts: list[str] = []
+        input_parts: list[str] = []
+
+        for message in messages:
+            role = message.get("role", "")
+            content = message.get("content", "")
+            if not content:
+                continue
+            if role == "system":
+                system_parts.append(content)
+            elif role == "user":
+                input_parts.append(content)
+            else:
+                input_parts.append(f"{role}:\n{content}")
+
+        payload: dict[str, Any] = {
+            "model": model_id,
+            "input": "\n\n".join(input_parts),
+            "generation_config": {
+                "temperature": temperature,
+                "max_output_tokens": max_tokens,
+            },
+        }
+        if system_parts:
+            payload["system_instruction"] = "\n\n".join(system_parts)
+        return payload
 
     @staticmethod
     def _build_messages(
@@ -287,6 +426,8 @@ class LLMService:
 
     @staticmethod
     def _parse_response(payload: object) -> str:
+        if isinstance(payload, str) and payload.strip():
+            return payload.strip()
         choices = getattr(payload, "choices", None)
         if choices:
             message = getattr(choices[0], "message", None)
@@ -312,6 +453,43 @@ def _loads_json_object(text: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("Language model returned JSON that is not an object.")
     return payload
+
+
+def _parse_google_ai_studio_response(payload: dict[str, Any]) -> str:
+    output_text = payload.get("output_text")
+    if isinstance(output_text, str) and output_text.strip():
+        return output_text.strip()
+
+    candidates = payload.get("candidates")
+    if isinstance(candidates, list) and candidates:
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text = "\n".join(
+            part.get("text", "") for part in parts if isinstance(part, dict)
+        ).strip()
+        if text:
+            return text
+
+    raise RuntimeError("Google AI Studio returned an unexpected response.")
+
+
+def _provider_label(provider: str) -> str:
+    if provider == "google_ai_studio":
+        return "Google AI Studio"
+    if provider == "huggingface":
+        return "Hugging Face"
+    return provider
+
+
+def _http_error_detail(exc: httpx.HTTPStatusError) -> str:
+    try:
+        payload = exc.response.json()
+    except ValueError:
+        return exc.response.text[:300]
+
+    message = payload.get("error", {}).get("message")
+    if isinstance(message, str) and message:
+        return message[:300]
+    return str(payload)[:300]
 
 
 def _tool_response_prompt_name(tool_name: str) -> str:
