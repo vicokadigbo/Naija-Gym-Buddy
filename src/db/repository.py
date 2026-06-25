@@ -216,6 +216,18 @@ class SupabaseRepository:
 
         return await to_thread.run_sync(op)
 
+    async def get_food_references(self) -> list[dict[str, Any]]:
+        def op() -> list[dict[str, Any]]:
+            return (
+                self.client.table("food_reference_cache")
+                .select("*")
+                .eq("country_context", "Nigeria")
+                .execute()
+                .data
+            )
+
+        return await to_thread.run_sync(op)
+
     async def save_diet_suggestion(self, payload: dict[str, Any]) -> None:
         def op() -> None:
             self.client.table("diet_suggestions").insert(payload).execute()
