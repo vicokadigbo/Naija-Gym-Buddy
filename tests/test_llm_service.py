@@ -1,6 +1,10 @@
+from types import SimpleNamespace
+
 from src.core.config import Settings
 from src.services.llm_service import (
     LLMService,
+    _parse_huggingface_stream_chunk,
+    _parse_google_ai_studio_stream_line,
     _parse_google_ai_studio_response,
     _tool_response_prompt_name,
 )
@@ -176,3 +180,27 @@ def test_google_ai_studio_response_parser_keeps_generate_content_compatibility()
     }
 
     assert _parse_google_ai_studio_response(payload) == "Hello from generateContent"
+
+
+def test_google_ai_studio_stream_parser_reads_text_delta() -> None:
+    line = 'data: {"event_type":"step.delta","delta":{"type":"text","text":"Hello"}}'
+
+    assert _parse_google_ai_studio_stream_line(line) == "Hello"
+
+
+def test_google_ai_studio_stream_parser_ignores_non_text_events() -> None:
+    assert _parse_google_ai_studio_stream_line("") is None
+    assert _parse_google_ai_studio_stream_line(": keep-alive") is None
+    assert _parse_google_ai_studio_stream_line('data: {"event_type":"step.start"}') is None
+
+
+def test_huggingface_stream_parser_reads_delta_content() -> None:
+    payload = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                delta=SimpleNamespace(content="Hello"),
+            )
+        ]
+    )
+
+    assert _parse_huggingface_stream_chunk(payload) == "Hello"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import asdict
 from typing import Any
 from uuid import UUID
@@ -137,6 +138,447 @@ class AgentService:
             len(response.reply),
         )
         return response
+
+    async def chat_stream(self, customer_id: UUID | None, message: str) -> AsyncIterator[dict[str, Any]]:
+        logger.info(
+            "agent.chat_stream.start customer_id=%s message=%s",
+            customer_id or "new_customer",
+            preview(message),
+        )
+        yield {"event": "status", "message": "Loading your profile..."}
+        customer = await self.customer_service.get_or_create_customer(customer_id)
+        logger.info("agent.customer.loaded customer_id=%s existing=%s", customer.customer_id, customer_id is not None)
+
+        yield {"event": "status", "message": "Checking recent context..."}
+        memory, recent_chats = await self.memory_service.load_context(customer.customer_id)
+        context = self._format_runtime_context(memory, recent_chats)
+        logger.info(
+            "agent.context.loaded customer_id=%s memory_count=%s recent_chat_count=%s context_chars=%s",
+            customer.customer_id,
+            len(memory),
+            len(recent_chats),
+            len(context),
+        )
+
+        yield {"event": "status", "message": "Choosing the best response path..."}
+        decision = await self.router.adecide(message, context)
+        await self.repository.save_chat_message(customer.customer_id, "user", message, decision.intent)
+        logger.info("agent.chat.user_saved customer_id=%s intent=%s", customer.customer_id, decision.intent)
+
+        if decision.needs_more_info:
+            if not decision.follow_up_question:
+                raise RuntimeError("Routing model requested more information without a follow-up question.")
+            response = AgentFinalResponse(
+                customer_id=customer.customer_id,
+                reply=decision.follow_up_question,
+                intent=decision.intent,
+                tool_used=None,
+                needs_more_info=True,
+                missing_fields=decision.missing_fields or [],
+            )
+            async for event in self._stream_static_response(
+                response,
+                after_reply=lambda reply: [
+                    self.repository.save_chat_message(customer.customer_id, "assistant", reply, decision.intent),
+                    self.memory_service.remember_pending_clarification(
+                        customer.customer_id,
+                        decision.intent,
+                        message,
+                        reply,
+                    ),
+                ],
+            ):
+                yield event
+            return
+
+        if decision.intent == "profile_update":
+            async for event in self._stream_profile_update(customer, message, context, memory):
+                yield event
+            return
+
+        tool_calls = decision.tool_calls or []
+        if len(tool_calls) > 1:
+            async for event in self._stream_multiple_tools(customer, tool_calls, memory, context, message, decision.intent):
+                yield event
+            return
+
+        if decision.tool_name == "calorie_estimation_tool":
+            raw_meal_text = self._tool_input_text(decision.tool_input, ("raw_meal_text", "request_text"), message)
+            async for event in self._stream_calorie_estimation(customer, raw_meal_text, context, message, memory):
+                yield event
+            return
+
+        if decision.tool_name == "diet_suggestion_tool":
+            request_text = self._tool_input_text(decision.tool_input, ("request_text",), message)
+            async for event in self._stream_diet_suggestion(customer, request_text, memory, context, message):
+                yield event
+            return
+
+        if decision.tool_name == "workout_rest_tool":
+            request_text = self._tool_input_text(decision.tool_input, ("request_text",), message)
+            async for event in self._stream_workout(customer, request_text, context, message, memory):
+                yield event
+            return
+
+        if decision.tool_name == "web_search_tool":
+            async for event in self._stream_web_search(customer, decision.tool_input or {}, context, message, memory):
+                yield event
+            return
+
+        response = AgentFinalResponse(
+            customer_id=customer.customer_id,
+            reply="",
+            intent="general_chat",
+            tool_used=None,
+            needs_more_info=False,
+            missing_fields=[],
+        )
+        async for event in self._stream_final_response(
+            response,
+            self.llm_service.generate_reply_stream(message, context),
+            after_reply=lambda reply: [
+                self.repository.save_chat_message(customer.customer_id, "assistant", reply, "general_chat"),
+                self.memory_service.remember_clarification_resolution(customer.customer_id, message, memory),
+            ],
+        ):
+            yield event
+
+    async def _stream_profile_update(
+        self,
+        customer: CustomerContext,
+        message: str,
+        context: str,
+        memory: list[dict],
+    ) -> AsyncIterator[dict[str, Any]]:
+        yield {"event": "status", "message": "Updating your profile context..."}
+        profile_updates = await self.llm_service.generate_profile_update(message, context)
+        updates = await self.customer_service.update_profile(customer, profile_updates)
+        remember_task = asyncio.create_task(
+            self.memory_service.remember_profile_update(
+                customer.customer_id,
+                self._profile_memory_snapshot(customer, updates),
+            )
+        )
+        response = AgentFinalResponse(
+            customer_id=customer.customer_id,
+            reply="",
+            intent="profile_update",
+            tool_used=None,
+            needs_more_info=False,
+            missing_fields=[],
+        )
+        async for event in self._stream_final_response(
+            response,
+            self.llm_service.generate_tool_response_stream(
+                user_message=message,
+                context=context,
+                tool_name="profile_update",
+                tool_result={"updates": updates},
+            ),
+            after_reply=lambda reply: [
+                self.repository.save_chat_message(customer.customer_id, "assistant", reply, "profile_update"),
+                remember_task,
+                self.memory_service.remember_clarification_resolution(customer.customer_id, message, memory),
+            ],
+        ):
+            yield event
+
+    async def _stream_calorie_estimation(
+        self,
+        customer: CustomerContext,
+        raw_meal_text: str,
+        context: str,
+        user_message: str,
+        memory: list[dict],
+    ) -> AsyncIterator[dict[str, Any]]:
+        yield {"event": "status", "message": "Estimating calories..."}
+        result = await self.calorie_tool.run(customer.customer_id, raw_meal_text, runtime_context=context)
+        calorie_result = asdict(result)
+        if _calorie_result_needs_web_fallback(calorie_result):
+            async for event in self._stream_web_search(
+                customer,
+                _web_search_input_for_calorie_fallback(raw_meal_text, user_message),
+                context,
+                user_message,
+                memory,
+            ):
+                yield event
+            return
+
+        response = AgentFinalResponse(
+            customer_id=customer.customer_id,
+            reply="",
+            intent="calorie_estimation",
+            tool_used=self.calorie_tool.name,
+            needs_more_info=False,
+            missing_fields=[],
+        )
+        async for event in self._stream_final_response(
+            response,
+            self.llm_service.generate_tool_response_stream(
+                user_message=user_message,
+                context=context,
+                tool_name=self.calorie_tool.name,
+                tool_result=calorie_result,
+            ),
+            after_reply=lambda reply: [
+                self.repository.save_chat_message(customer.customer_id, "assistant", reply, "calorie_estimation"),
+                self.memory_service.remember_calorie_estimate(customer.customer_id, raw_meal_text, result),
+                self.memory_service.remember_clarification_resolution(customer.customer_id, user_message, memory),
+            ],
+        ):
+            yield event
+
+    async def _stream_diet_suggestion(
+        self,
+        customer: CustomerContext,
+        request_text: str,
+        memory: list[dict],
+        context: str,
+        user_message: str,
+    ) -> AsyncIterator[dict[str, Any]]:
+        yield {"event": "status", "message": "Checking recent meals..."}
+        food_logs = await self.repository.get_food_logs(customer.customer_id)
+        result = await self.diet_tool.run(
+            customer.customer_id,
+            customer,
+            request_text,
+            memory,
+            food_logs,
+            runtime_context=context,
+        )
+        response = AgentFinalResponse(
+            customer_id=customer.customer_id,
+            reply="",
+            intent="diet_suggestion",
+            tool_used=self.diet_tool.name,
+            needs_more_info=False,
+            missing_fields=[],
+        )
+        async for event in self._stream_final_response(
+            response,
+            self.llm_service.generate_tool_response_stream(
+                user_message=user_message,
+                context=context,
+                tool_name=self.diet_tool.name,
+                tool_result=result,
+            ),
+            after_reply=lambda reply: [
+                self.repository.save_chat_message(customer.customer_id, "assistant", reply, "diet_suggestion"),
+                self.memory_service.remember_diet_suggestion(customer.customer_id, request_text, result),
+                self.memory_service.remember_clarification_resolution(customer.customer_id, user_message, memory),
+            ],
+        ):
+            yield event
+
+    async def _stream_workout(
+        self,
+        customer: CustomerContext,
+        request_text: str,
+        context: str,
+        user_message: str,
+        memory: list[dict],
+    ) -> AsyncIterator[dict[str, Any]]:
+        yield {"event": "status", "message": "Checking recent workouts..."}
+        workout_history = await self.repository.get_workout_logs(customer.customer_id)
+        result = await self.workout_tool.run(
+            customer.customer_id,
+            customer,
+            request_text,
+            workout_history,
+            runtime_context=context,
+        )
+        response = AgentFinalResponse(
+            customer_id=customer.customer_id,
+            reply="",
+            intent="workout_rest_suggestion",
+            tool_used=self.workout_tool.name,
+            needs_more_info=False,
+            missing_fields=[],
+        )
+        async for event in self._stream_final_response(
+            response,
+            self.llm_service.generate_tool_response_stream(
+                user_message=user_message,
+                context=context,
+                tool_name=self.workout_tool.name,
+                tool_result=asdict(result),
+            ),
+            after_reply=lambda reply: [
+                self.repository.save_chat_message(customer.customer_id, "assistant", reply, "workout_rest_suggestion"),
+                self._save_generated_workout_plan(customer, result, reply),
+                self.memory_service.remember_workout_suggestion(customer.customer_id, request_text, result, reply),
+                self.memory_service.remember_clarification_resolution(customer.customer_id, user_message, memory),
+            ],
+        ):
+            yield event
+
+    async def _stream_web_search(
+        self,
+        customer: CustomerContext,
+        tool_input: dict[str, Any],
+        context: str,
+        user_message: str,
+        memory: list[dict],
+    ) -> AsyncIterator[dict[str, Any]]:
+        yield {"event": "status", "message": "Searching for supporting info..."}
+        result = await self._run_web_search(customer, tool_input, context, user_message)
+        response = AgentFinalResponse(
+            customer_id=customer.customer_id,
+            reply="",
+            intent="general_chat",
+            tool_used=self.web_search_tool.name,
+            needs_more_info=False,
+            missing_fields=[],
+        )
+        async for event in self._stream_final_response(
+            response,
+            self.llm_service.generate_tool_response_stream(
+                user_message=user_message,
+                context=context,
+                tool_name=self.web_search_tool.name,
+                tool_result=result,
+            ),
+            after_reply=lambda reply: [
+                self.repository.save_chat_message(customer.customer_id, "assistant", reply, "general_chat"),
+                self._remember_web_search_answer(
+                    customer.customer_id,
+                    reply,
+                    [{"tool_name": self.web_search_tool.name, "result": result}],
+                ),
+                self.memory_service.remember_clarification_resolution(customer.customer_id, user_message, memory),
+            ],
+        ):
+            yield event
+
+    async def _stream_multiple_tools(
+        self,
+        customer: CustomerContext,
+        tool_calls: list[dict[str, Any]],
+        memory: list[dict],
+        context: str,
+        user_message: str,
+        intent: str,
+    ) -> AsyncIterator[dict[str, Any]]:
+        yield {"event": "status", "message": "Running the requested tools..."}
+        food_logs_task = None
+        workout_history_task = None
+        if any(call.get("tool_name") == "diet_suggestion_tool" for call in tool_calls):
+            food_logs_task = asyncio.create_task(self.repository.get_food_logs(customer.customer_id))
+        if any(call.get("tool_name") == "workout_rest_tool" for call in tool_calls):
+            workout_history_task = asyncio.create_task(self.repository.get_workout_logs(customer.customer_id))
+
+        results: list[dict[str, Any]] = []
+        for call in tool_calls:
+            tool_name = call.get("tool_name")
+            tool_input = call.get("tool_input") if isinstance(call.get("tool_input"), dict) else {}
+
+            if tool_name == "calorie_estimation_tool":
+                raw_meal_text = self._tool_input_text(tool_input, ("raw_meal_text", "request_text"), user_message)
+                result = await self.calorie_tool.run(customer.customer_id, raw_meal_text, runtime_context=context)
+                calorie_result = asdict(result)
+                if _calorie_result_needs_web_fallback(calorie_result):
+                    web_result = await self._run_web_search(
+                        customer,
+                        _web_search_input_for_calorie_fallback(raw_meal_text, user_message),
+                        context,
+                        user_message,
+                    )
+                    results.append({"tool_name": self.web_search_tool.name, "result": web_result})
+                else:
+                    results.append({"tool_name": tool_name, "result": calorie_result})
+                    await self.memory_service.remember_calorie_estimate(customer.customer_id, raw_meal_text, result)
+            elif tool_name == "diet_suggestion_tool":
+                request_text = self._tool_input_text(tool_input, ("request_text",), user_message)
+                food_logs = await food_logs_task if food_logs_task else []
+                result = await self.diet_tool.run(
+                    customer.customer_id,
+                    customer,
+                    request_text,
+                    memory,
+                    food_logs,
+                    runtime_context=context,
+                )
+                results.append({"tool_name": tool_name, "result": result})
+                await self.memory_service.remember_diet_suggestion(customer.customer_id, request_text, result)
+            elif tool_name == "workout_rest_tool":
+                request_text = self._tool_input_text(tool_input, ("request_text",), user_message)
+                workout_history = await workout_history_task if workout_history_task else []
+                result = await self.workout_tool.run(
+                    customer.customer_id,
+                    customer,
+                    request_text,
+                    workout_history,
+                    runtime_context=context,
+                )
+                results.append({"tool_name": tool_name, "result": asdict(result)})
+                await self.memory_service.remember_workout_suggestion(customer.customer_id, request_text, result)
+            elif tool_name == "web_search_tool":
+                result = await self._run_web_search(customer, tool_input, context, user_message)
+                results.append({"tool_name": tool_name, "result": result})
+
+        if not results:
+            raise RuntimeError("Router returned multi-tool calls, but no supported tools could run.")
+
+        response = AgentFinalResponse(
+            customer_id=customer.customer_id,
+            reply="",
+            intent=intent,
+            tool_used=", ".join(result["tool_name"] for result in results),
+            needs_more_info=False,
+            missing_fields=[],
+        )
+        async for event in self._stream_final_response(
+            response,
+            self.llm_service.generate_tool_response_stream(
+                user_message=user_message,
+                context=context,
+                tool_name="multi_tool",
+                tool_result={"tool_results": results},
+            ),
+            after_reply=lambda reply: [
+                self.repository.save_chat_message(customer.customer_id, "assistant", reply, intent),
+                self._save_multi_tool_workout_plans(customer, results, reply),
+                self._remember_web_search_answer(customer.customer_id, reply, results),
+                self.memory_service.remember_clarification_resolution(customer.customer_id, user_message, memory),
+            ],
+        ):
+            yield event
+
+    async def _stream_static_response(
+        self,
+        response: AgentFinalResponse,
+        after_reply: Callable[[str], list[Awaitable[Any]]],
+    ) -> AsyncIterator[dict[str, Any]]:
+        yield _stream_metadata_event(response)
+        if response.reply:
+            yield {"event": "delta", "text": response.reply}
+        await asyncio.gather(*after_reply(response.reply))
+        yield {"event": "done", **final_response_to_dict(response)}
+
+    async def _stream_final_response(
+        self,
+        response: AgentFinalResponse,
+        chunks: AsyncIterator[str],
+        after_reply: Callable[[str], list[Awaitable[Any]]],
+    ) -> AsyncIterator[dict[str, Any]]:
+        yield _stream_metadata_event(response)
+        reply_parts: list[str] = []
+        async for chunk in chunks:
+            if not chunk:
+                continue
+            reply_parts.append(chunk)
+            yield {"event": "delta", "text": chunk}
+        response.reply = "".join(reply_parts).strip()
+        await asyncio.gather(*after_reply(response.reply))
+        logger.info(
+            "agent.chat_stream.done customer_id=%s intent=%s tool_used=%s reply_chars=%s",
+            response.customer_id,
+            response.intent,
+            response.tool_used,
+            len(response.reply),
+        )
+        yield {"event": "done", **final_response_to_dict(response)}
 
     async def _handle_profile_update(
         self,
@@ -310,6 +752,12 @@ class AgentService:
         intent: str,
     ) -> AgentFinalResponse:
         results: list[dict[str, Any]] = []
+        food_logs_task = None
+        workout_history_task = None
+        if any(call.get("tool_name") == "diet_suggestion_tool" for call in tool_calls):
+            food_logs_task = asyncio.create_task(self.repository.get_food_logs(customer.customer_id))
+        if any(call.get("tool_name") == "workout_rest_tool" for call in tool_calls):
+            workout_history_task = asyncio.create_task(self.repository.get_workout_logs(customer.customer_id))
 
         for call in tool_calls:
             tool_name = call.get("tool_name")
@@ -339,7 +787,7 @@ class AgentService:
                 logger.info("agent.tools.multi.call_done customer_id=%s tool=%s", customer.customer_id, tool_name)
             elif tool_name == "diet_suggestion_tool":
                 request_text = self._tool_input_text(tool_input, ("request_text",), user_message)
-                food_logs = await self.repository.get_food_logs(customer.customer_id)
+                food_logs = await food_logs_task if food_logs_task else []
                 result = await self.diet_tool.run(
                     customer.customer_id,
                     customer,
@@ -353,7 +801,7 @@ class AgentService:
                 logger.info("agent.tools.multi.call_done customer_id=%s tool=%s", customer.customer_id, tool_name)
             elif tool_name == "workout_rest_tool":
                 request_text = self._tool_input_text(tool_input, ("request_text",), user_message)
-                workout_history = await self.repository.get_workout_logs(customer.customer_id)
+                workout_history = await workout_history_task if workout_history_task else []
                 result = await self.workout_tool.run(
                     customer.customer_id,
                     customer,
@@ -599,6 +1047,17 @@ class AgentService:
 
 def final_response_to_dict(response: AgentFinalResponse) -> dict:
     return asdict(response)
+
+
+def _stream_metadata_event(response: AgentFinalResponse) -> dict[str, Any]:
+    return {
+        "event": "metadata",
+        "customer_id": response.customer_id,
+        "intent": response.intent,
+        "tool_used": response.tool_used,
+        "needs_more_info": response.needs_more_info,
+        "missing_fields": response.missing_fields or [],
+    }
 
 
 def _calorie_result_needs_web_fallback(result: dict[str, Any]) -> bool:

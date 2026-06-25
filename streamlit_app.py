@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
@@ -270,6 +271,24 @@ def send_message(message: str) -> dict[str, Any]:
     return response.json()
 
 
+def stream_message(message: str):
+    payload = {
+        "customer_id": st.session_state.customer_id,
+        "message": message,
+    }
+    with httpx.stream(
+        "POST",
+        f"{st.session_state.api_url.rstrip('/')}/agent/chat/stream",
+        json=payload,
+        timeout=90,
+    ) as response:
+        response.raise_for_status()
+        for line in response.iter_lines():
+            if not line:
+                continue
+            yield json.loads(line)
+
+
 def render_header() -> None:
     st.markdown(
         """
@@ -336,33 +355,61 @@ def handle_user_message(message: str) -> None:
         st.markdown(message)
 
     with st.chat_message("assistant"):
-        with st.spinner("Thinking through it..."):
-            try:
+        reply_placeholder = st.empty()
+        status_placeholder = st.empty()
+        reply = ""
+        data: dict[str, Any] = {}
+
+        try:
+            for event in stream_message(message):
+                event_type = event.get("event")
+                if event_type == "status":
+                    status_placeholder.markdown(f'<div class="meta">{event.get("message", "")}</div>', unsafe_allow_html=True)
+                elif event_type == "metadata":
+                    data.update(event)
+                    st.session_state.customer_id = event.get("customer_id") or st.session_state.customer_id
+                elif event_type == "delta":
+                    reply += event.get("text", "")
+                    reply_placeholder.markdown(reply)
+                elif event_type == "done":
+                    data.update(event)
+                    reply = event.get("reply") or reply
+                    st.session_state.customer_id = event.get("customer_id") or st.session_state.customer_id
+                    reply_placeholder.markdown(reply)
+                elif event_type == "error":
+                    reply = f"The API returned an error: {event.get('detail', 'Unknown error')}"
+                    st.error(reply)
+                    st.session_state.messages.append({"role": "assistant", "content": reply})
+                    return
+        except httpx.ConnectError:
+            reply = "I cannot reach the API yet. Start the FastAPI server, then try again."
+            st.error(reply)
+            st.session_state.messages.append({"role": "assistant", "content": reply})
+            return
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
                 data = send_message(message)
-            except httpx.ConnectError:
-                reply = "I cannot reach the API yet. Start the FastAPI server, then try again."
-                st.error(reply)
-                st.session_state.messages.append({"role": "assistant", "content": reply})
-                return
-            except httpx.HTTPStatusError as exc:
+                st.session_state.customer_id = data.get("customer_id") or st.session_state.customer_id
+                reply = data.get("reply", "I got a response, but it did not include a reply.")
+                reply_placeholder.markdown(reply)
+            else:
                 detail = exc.response.text[:500]
                 reply = f"The API returned an error: {detail}"
                 st.error(reply)
                 st.session_state.messages.append({"role": "assistant", "content": reply})
                 return
-            except httpx.HTTPError as exc:
-                reply = f"Something went wrong while talking to the API: {exc}"
-                st.error(reply)
-                st.session_state.messages.append({"role": "assistant", "content": reply})
-                return
+        except (httpx.HTTPError, json.JSONDecodeError) as exc:
+            reply = f"Something went wrong while talking to the API: {exc}"
+            st.error(reply)
+            st.session_state.messages.append({"role": "assistant", "content": reply})
+            return
 
-        st.session_state.customer_id = data.get("customer_id") or st.session_state.customer_id
-        reply = data.get("reply", "I got a response, but it did not include a reply.")
+        status_placeholder.empty()
+        reply = reply or data.get("reply", "I got a response, but it did not include a reply.")
         intent = data.get("intent", "unknown")
         tool_used = data.get("tool_used") or "conversation"
         meta = f"Intent: {intent} | Tool: {tool_used}"
 
-        st.markdown(reply)
         st.markdown(f'<div class="meta">{meta}</div>', unsafe_allow_html=True)
         st.session_state.messages.append({"role": "assistant", "content": reply, "meta": meta})
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -44,7 +45,7 @@ class LLMService:
                 model_id,
                 messages,
                 max_tokens=350,
-                temperature=0.55,
+                temperature=0.65,
             )
         except InferenceTimeoutError as exc:
             logger.warning("%s request timed out.", provider_label)
@@ -67,6 +68,51 @@ class LLMService:
         reply = self._parse_response(response)
         logger.info("llm.general_chat.done reply_chars=%s", len(reply))
         return reply
+
+    async def generate_reply_stream(self, user_message: str, context: str = "") -> AsyncIterator[str]:
+        provider, api_key, model_id = self.settings.require_llm()
+        provider_label = _provider_label(provider)
+        logger.info(
+            "llm.general_chat_stream.start provider=%s model=%s message_chars=%s context_chars=%s",
+            provider,
+            model_id,
+            len(user_message),
+            len(context),
+        )
+        messages = self._build_messages(
+            user_message=user_message,
+            context=context,
+            system_prompt=self.settings.get_prompt("system"),
+            task_prompt=self.settings.get_prompt("general_chat"),
+        )
+
+        try:
+            async for chunk in self._chat_completion_stream(
+                provider,
+                api_key,
+                model_id,
+                messages,
+                max_tokens=350,
+                temperature=0.65,
+            ):
+                yield chunk
+        except InferenceTimeoutError as exc:
+            logger.warning("%s stream request timed out.", provider_label)
+            raise RuntimeError("The language model timed out. Please try again.") from exc
+        except HfHubHTTPError as exc:
+            detail = str(exc)[:300]
+            logger.warning("%s stream returned an HTTP error: %s", provider_label, detail)
+            raise RuntimeError(f"The language model service returned an error: {detail}") from exc
+        except httpx.TimeoutException as exc:
+            logger.warning("%s stream request timed out.", provider_label)
+            raise RuntimeError("The language model timed out. Please try again.") from exc
+        except httpx.HTTPStatusError as exc:
+            detail = _http_error_detail(exc)
+            logger.warning("%s stream returned an HTTP error: %s", provider_label, detail)
+            raise RuntimeError(f"The language model service returned an error: {detail}") from exc
+        except Exception as exc:
+            logger.warning("%s stream request failed: %s", provider_label, exc)
+            raise RuntimeError(f"The language model request failed: {exc}") from exc
 
     async def generate_router_decision(self, user_message: str, context: str = "") -> str:
         provider, api_key, model_id = self.settings.require_llm()
@@ -259,7 +305,7 @@ class LLMService:
                 model_id,
                 messages,
                 max_tokens=500,
-                temperature=0.55,
+                temperature=0.65,
             )
         except InferenceTimeoutError as exc:
             logger.warning("%s tool response request timed out.", provider_label)
@@ -282,6 +328,59 @@ class LLMService:
         reply = self._parse_response(response)
         logger.info("llm.tool_response.done tool_name=%s reply_chars=%s", tool_name, len(reply))
         return reply
+
+    async def generate_tool_response_stream(
+        self,
+        user_message: str,
+        context: str,
+        tool_name: str,
+        tool_result: dict[str, Any],
+    ) -> AsyncIterator[str]:
+        provider, api_key, model_id = self.settings.require_llm()
+        provider_label = _provider_label(provider)
+        logger.info(
+            "llm.tool_response_stream.start provider=%s model=%s tool_name=%s result_keys=%s",
+            provider,
+            model_id,
+            tool_name,
+            list(tool_result.keys()),
+        )
+        messages = self._build_tool_messages(
+            user_message=user_message,
+            context=context,
+            tool_name=tool_name,
+            tool_result=tool_result,
+            system_prompt=self.settings.get_prompt("system"),
+            tool_response_prompt=self.settings.get_prompt(_tool_response_prompt_name(tool_name)),
+        )
+
+        try:
+            async for chunk in self._chat_completion_stream(
+                provider,
+                api_key,
+                model_id,
+                messages,
+                max_tokens=500,
+                temperature=0.65,
+            ):
+                yield chunk
+        except InferenceTimeoutError as exc:
+            logger.warning("%s tool response stream request timed out.", provider_label)
+            raise RuntimeError("The language model timed out while writing the tool response.") from exc
+        except HfHubHTTPError as exc:
+            detail = str(exc)[:300]
+            logger.warning("%s tool response stream returned an HTTP error: %s", provider_label, detail)
+            raise RuntimeError(f"The language model returned an error while writing the tool response: {detail}") from exc
+        except httpx.TimeoutException as exc:
+            logger.warning("%s tool response stream request timed out.", provider_label)
+            raise RuntimeError("The language model timed out while writing the tool response.") from exc
+        except httpx.HTTPStatusError as exc:
+            detail = _http_error_detail(exc)
+            logger.warning("%s tool response stream returned an HTTP error: %s", provider_label, detail)
+            raise RuntimeError(f"The language model returned an error while writing the tool response: {detail}") from exc
+        except Exception as exc:
+            logger.warning("%s tool response stream request failed: %s", provider_label, exc)
+            raise RuntimeError(f"The language model request failed while writing the tool response: {exc}") from exc
 
     async def _chat_completion(
         self,
@@ -310,11 +409,72 @@ class LLMService:
             )
         raise RuntimeError(f"Unsupported LLM provider: {provider}")
 
+    async def _chat_completion_stream(
+        self,
+        provider: str,
+        api_key: str,
+        model_id: str,
+        messages: list[dict[str, str]],
+        max_tokens: int = 500,
+        temperature: float = 0.7,
+    ) -> AsyncIterator[str]:
+        if provider == "google_ai_studio":
+            async for chunk in self._google_ai_studio_completion_stream(
+                api_key,
+                model_id,
+                messages,
+                max_tokens,
+                temperature,
+            ):
+                yield chunk
+            return
+        if provider == "huggingface":
+            async for chunk in self._huggingface_completion_stream(
+                api_key,
+                model_id,
+                messages,
+                max_tokens,
+                temperature,
+            ):
+                yield chunk
+            return
+
+        response = await self._chat_completion(
+            provider,
+            api_key,
+            model_id,
+            messages,
+            max_tokens,
+            temperature,
+        )
+        yield self._parse_response(response)
+
     def _get_client(self, token: str) -> AsyncInferenceClient:
         if self._client is None or self._client_token != token:
             self._client = AsyncInferenceClient(provider="auto", api_key=token, timeout=30)
             self._client_token = token
         return self._client
+
+    async def _huggingface_completion_stream(
+        self,
+        api_key: str,
+        model_id: str,
+        messages: list[dict[str, str]],
+        max_tokens: int,
+        temperature: float,
+    ) -> AsyncIterator[str]:
+        client = self._get_client(api_key)
+        stream = await client.chat_completion(
+            model=model_id,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stream=True,
+        )
+        async for chunk in stream:
+            text = _parse_huggingface_stream_chunk(chunk)
+            if text:
+                yield text
 
     async def _google_ai_studio_completion(
         self,
@@ -338,6 +498,34 @@ class LLMService:
             )
             response.raise_for_status()
         return _parse_google_ai_studio_response(response.json())
+
+    async def _google_ai_studio_completion_stream(
+        self,
+        api_key: str,
+        model_id: str,
+        messages: list[dict[str, str]],
+        max_tokens: int,
+        temperature: float,
+    ) -> AsyncIterator[str]:
+        request_body = self._build_google_ai_studio_payload(
+            messages,
+            model_id,
+            max_tokens,
+            temperature,
+        )
+        request_body["stream"] = True
+        async with httpx.AsyncClient(timeout=30) as client:
+            async with client.stream(
+                "POST",
+                "https://generativelanguage.googleapis.com/v1beta/interactions?alt=sse",
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json=request_body,
+            ) as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    chunk = _parse_google_ai_studio_stream_line(line)
+                    if chunk:
+                        yield chunk
 
     @staticmethod
     def _build_google_ai_studio_payload(
@@ -455,6 +643,16 @@ def _loads_json_object(text: str) -> dict[str, Any]:
     return payload
 
 
+def _parse_huggingface_stream_chunk(payload: object) -> str | None:
+    choices = getattr(payload, "choices", None)
+    if not choices:
+        return None
+
+    delta = getattr(choices[0], "delta", None)
+    content = getattr(delta, "content", None)
+    return content if isinstance(content, str) else None
+
+
 def _parse_google_ai_studio_response(payload: dict[str, Any]) -> str:
     output_text = payload.get("output_text")
     if isinstance(output_text, str) and output_text.strip():
@@ -480,6 +678,33 @@ def _parse_google_ai_studio_response(payload: dict[str, Any]) -> str:
     keys = ", ".join(sorted(str(key) for key in payload.keys()))
     detail = f"status={status}, keys={keys}" if keys else f"status={status}"
     raise RuntimeError(f"Google AI Studio returned no text output ({detail}).")
+
+
+def _parse_google_ai_studio_stream_line(line: str) -> str | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith(":") or not stripped.startswith("data:"):
+        return None
+
+    data = stripped.removeprefix("data:").strip()
+    if data == "[DONE]":
+        return None
+
+    try:
+        payload = json.loads(data)
+    except json.JSONDecodeError:
+        return None
+
+    if payload.get("event_type") == "step.delta":
+        delta = payload.get("delta")
+        if isinstance(delta, dict) and delta.get("type") == "text":
+            text = delta.get("text")
+            return text if isinstance(text, str) else None
+
+    text = payload.get("text")
+    if isinstance(text, str):
+        return text
+
+    return None
 
 
 def _join_google_text_parts(parts: object) -> str:
