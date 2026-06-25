@@ -11,6 +11,7 @@ class AgentDecision:
     tool_name: str | None
     tool_input: dict[str, Any] | None
     missing_fields: list[str] | None = None
+    tool_calls: list[dict[str, Any]] | None = None
 
 
 @dataclass

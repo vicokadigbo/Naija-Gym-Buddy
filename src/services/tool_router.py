@@ -1,139 +1,184 @@
-import re
+import json
+from typing import Any
 
+from src.core.logger import get_logger
 from src.dataclasses.agent import AgentDecision
+from src.services.llm_service import LLMService
 
 
-CALORIE_WORDS = (
-    "ate",
-    "eaten",
-    "had",
-    "meal",
-    "calorie",
-    "calories",
-    "macros",
-    "protein",
-    "carbs",
-    "fat",
-    "eba",
-    "egusi",
-    "rice",
-    "beans",
-    "yam",
-    "plantain",
-    "akara",
-    "suya",
-    "moi moi",
-)
-DIET_WORDS = ("diet", "eat", "dinner", "breakfast", "lunch", "meal plan", "suggest food", "what should i eat")
-WORKOUT_WORDS = ("workout", "train", "training", "exercise", "rest", "sore", "soreness", "gym", "leg day", "push day")
-PROFILE_WORDS = ("my goal", "i can train", "i prefer", "beginner", "intermediate", "advanced", "days a week")
-PORTION_WORDS = (
-    "wrap",
-    "wraps",
-    "cup",
-    "cups",
-    "plate",
-    "plates",
-    "bowl",
-    "bowls",
-    "piece",
-    "pieces",
-    "serving",
-    "servings",
-    "medium",
-    "small",
-    "large",
-    "spoon",
-    "spoons",
-    "one",
-    "two",
-    "three",
-    "four",
-    "five",
-)
-SOUP_WORDS = ("egusi", "ogbono", "okra", "oha", "banga", "stew", "soup")
-PROTEIN_WORDS = ("beef", "meat", "fish", "chicken", "turkey", "egg", "ponmo", "goat")
+logger = get_logger(__name__)
+
+VALID_INTENTS = {
+    "calorie_estimation",
+    "diet_suggestion",
+    "workout_rest_suggestion",
+    "profile_update",
+    "general_chat",
+}
+TOOL_BY_INTENT = {
+    "calorie_estimation": "calorie_estimation_tool",
+    "diet_suggestion": "diet_suggestion_tool",
+    "workout_rest_suggestion": "workout_rest_tool",
+}
+VALID_TOOL_NAMES = set(TOOL_BY_INTENT.values()) | {"web_search_tool"}
 
 
 class ToolRouter:
-    def decide(self, message: str) -> AgentDecision:
-        lowered = message.lower()
-        intent = self._classify(lowered)
+    def __init__(self, llm_service: LLMService) -> None:
+        self.llm_service = llm_service
 
-        if intent == "calorie_estimation":
-            missing_fields = self._missing_calorie_fields(lowered)
-            if missing_fields:
-                return AgentDecision(
-                    intent="calorie_estimation",
-                    needs_more_info=True,
-                    follow_up_question=self._calorie_follow_up(lowered),
-                    tool_name=None,
-                    tool_input=None,
-                    missing_fields=missing_fields,
-                )
-            return AgentDecision(
-                intent="calorie_estimation",
-                needs_more_info=False,
-                follow_up_question=None,
-                tool_name="calorie_estimation_tool",
-                tool_input={"raw_meal_text": message},
-                missing_fields=[],
+    async def adecide(self, message: str, context: str = "") -> AgentDecision:
+        try:
+            logger.info("router.start message_chars=%s context_chars=%s", len(message), len(context))
+            raw_decision = await self.llm_service.generate_router_decision(message, context)
+            payload = _loads_json_object(raw_decision)
+            decision = self._decision_from_payload(payload, message)
+            if decision.needs_more_info:
+                repaired = await self._try_repair_decision(message, context, payload)
+                if repaired is not None:
+                    decision = repaired
+            logger.info(
+                "router.decision intent=%s needs_more_info=%s tool_name=%s tool_calls=%s missing_fields=%s",
+                decision.intent,
+                decision.needs_more_info,
+                decision.tool_name,
+                len(decision.tool_calls or []),
+                decision.missing_fields or [],
             )
+            return decision
+        except (RuntimeError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            logger.warning("LLM tool routing failed; falling back to general_chat: %s", exc)
+            return _general_chat_fallback_decision()
 
-        tool_name = {
-            "diet_suggestion": "diet_suggestion_tool",
-            "workout_rest_suggestion": "workout_rest_tool",
-        }.get(intent)
+    async def _try_repair_decision(
+        self,
+        message: str,
+        context: str,
+        first_payload: dict[str, Any],
+    ) -> AgentDecision | None:
+        repair = getattr(self.llm_service, "generate_router_repair_decision", None)
+        if repair is None:
+            return None
+
+        try:
+            raw_repair = await repair(message, context, first_payload)
+            repaired_payload = _loads_json_object(raw_repair)
+            repaired_decision = self._decision_from_payload(repaired_payload, message)
+        except (RuntimeError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            logger.warning("LLM tool routing repair failed: %s", exc)
+            return None
+
+        if repaired_payload != first_payload:
+            logger.info(
+                "router.repair.applied intent=%s needs_more_info=%s tool_name=%s",
+                repaired_decision.intent,
+                repaired_decision.needs_more_info,
+                repaired_decision.tool_name,
+            )
+        return repaired_decision
+
+    def _decision_from_payload(self, payload: dict[str, Any], message: str) -> AgentDecision:
+        intent = payload.get("intent")
+        if not isinstance(intent, str) or intent not in VALID_INTENTS:
+            raise ValueError(f"Router model returned unsupported intent: {intent}")
+
+        needs_more_info = bool(payload.get("needs_more_info"))
+        missing_fields = _string_list(payload.get("missing_fields"))
+        follow_up_question = payload.get("follow_up_question")
+        if not isinstance(follow_up_question, str) or not follow_up_question.strip():
+            follow_up_question = None
+
+        tool_input = payload.get("tool_input")
+        if not isinstance(tool_input, dict):
+            tool_input = None
+
+        payload_tool_name = payload.get("tool_name")
+        tool_name = TOOL_BY_INTENT.get(intent)
+        if tool_name is None and payload_tool_name in VALID_TOOL_NAMES:
+            tool_name = str(payload_tool_name)
+        if needs_more_info:
+            tool_name = None
+
+        tool_calls = _tool_calls(payload.get("tool_calls"), message)
+        if needs_more_info:
+            tool_calls = []
+
+        if tool_name is None:
+            tool_input = None
+        elif tool_input is None:
+            tool_input = {"request_text": message}
+
+        if not tool_calls and tool_name:
+            tool_calls = [{"tool_name": tool_name, "tool_input": tool_input or {"request_text": message}}]
+
         return AgentDecision(
             intent=intent,
-            needs_more_info=False,
-            follow_up_question=None,
+            needs_more_info=needs_more_info,
+            follow_up_question=follow_up_question,
             tool_name=tool_name,
-            tool_input={"request_text": message} if tool_name else None,
-            missing_fields=[],
+            tool_input=tool_input,
+            missing_fields=missing_fields,
+            tool_calls=tool_calls,
         )
 
-    @staticmethod
-    def _classify(message: str) -> str:
-        if any(word in message for word in PROFILE_WORDS):
-            return "profile_update"
-        if any(word in message for word in CALORIE_WORDS):
-            if "what should i eat" not in message:
-                return "calorie_estimation"
-        if any(word in message for word in WORKOUT_WORDS):
-            return "workout_rest_suggestion"
-        if any(word in message for word in DIET_WORDS):
-            return "diet_suggestion"
-        return "general_chat"
 
-    @staticmethod
-    def _missing_calorie_fields(message: str) -> list[str]:
-        missing: list[str] = []
-        has_food = any(word in message for word in CALORIE_WORDS)
-        has_portion = any(word in message for word in PORTION_WORDS) or bool(re.search(r"\b\d+(\.\d+)?\b", message))
-        mentions_soup = any(word in message for word in SOUP_WORDS)
-        mentions_protein = any(word in message for word in PROTEIN_WORDS)
+def _loads_json_object(text: str) -> dict[str, Any]:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`")
+        if cleaned.startswith("json"):
+            cleaned = cleaned[4:].strip()
 
-        if not has_food:
-            missing.append("food_name")
-        if not has_portion:
-            if "eba" in message:
-                missing.append("eba_quantity")
-            if "egusi" in message:
-                missing.append("egusi_quantity")
-            if not missing:
-                missing.append("portion_size")
-        if mentions_soup and not mentions_protein:
-            missing.append("protein_details")
-        return missing
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start == -1 or end == -1 or end < start:
+        raise ValueError("Router model did not return a JSON object.")
 
-    @staticmethod
-    def _calorie_follow_up(message: str) -> str:
-        if "eba" in message and "egusi" in message:
-            return (
-                "How many wraps of eba did you eat, and how much egusi soup did you take? "
-                "Also, did you add meat, fish, or any other protein?"
-            )
-        if any(word in message for word in SOUP_WORDS):
-            return "What portion size did you eat, and did you add meat, fish, egg, or any other protein?"
-        return "What quantity or portion size did you eat? For example: cups, wraps, plates, bowls, or pieces."
+    payload = json.loads(cleaned[start : end + 1])
+    if not isinstance(payload, dict):
+        raise ValueError("Router model returned JSON that is not an object.")
+    return payload
+
+
+def _general_chat_fallback_decision() -> AgentDecision:
+    return AgentDecision(
+        intent="general_chat",
+        needs_more_info=False,
+        follow_up_question=None,
+        tool_name=None,
+        tool_input=None,
+        missing_fields=[],
+        tool_calls=[],
+    )
+
+
+def _string_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str) and item.strip()]
+
+
+def _tool_calls(value: object, message: str) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+
+    calls: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+
+        tool_name = item.get("tool_name")
+        if tool_name not in VALID_TOOL_NAMES:
+            intent = item.get("intent")
+            tool_name = TOOL_BY_INTENT.get(intent) if isinstance(intent, str) else None
+
+        if tool_name not in VALID_TOOL_NAMES:
+            continue
+
+        tool_input = item.get("tool_input")
+        if not isinstance(tool_input, dict):
+            tool_input = {"request_text": message}
+
+        calls.append({"tool_name": tool_name, "tool_input": tool_input})
+
+    return calls

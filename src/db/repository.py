@@ -96,16 +96,17 @@ class SupabaseRepository:
         cutoff = datetime.now(UTC) - timedelta(days=self.memory_window_days)
 
         def op() -> list[dict[str, Any]]:
-            return (
+            rows = (
                 self.client.table("chat_messages")
                 .select("role, content, intent, created_at")
                 .eq("customer_id", str(customer_id))
                 .gte("created_at", cutoff.isoformat())
-                .order("created_at", desc=False)
+                .order("created_at", desc=True)
                 .limit(30)
                 .execute()
                 .data
             )
+            return list(reversed(rows))
 
         return await to_thread.run_sync(op)
 
@@ -132,8 +133,9 @@ class SupabaseRepository:
         memory_type: str,
         summary: str,
         importance: int = 1,
+        ttl_days: int | None = None,
     ) -> None:
-        expires_at = datetime.now(UTC) + timedelta(days=self.memory_window_days)
+        expires_at = datetime.now(UTC) + timedelta(days=ttl_days or self.memory_window_days)
         payload = {
             "customer_id": str(customer_id),
             "memory_type": memory_type,
@@ -143,6 +145,35 @@ class SupabaseRepository:
         }
 
         def op() -> None:
+            self.client.table("user_memory").insert(payload).execute()
+
+        await to_thread.run_sync(op)
+
+    async def replace_memory(
+        self,
+        customer_id: UUID,
+        memory_type: str,
+        summary: str,
+        importance: int = 1,
+        ttl_days: int | None = None,
+    ) -> None:
+        expires_at = datetime.now(UTC) + timedelta(days=ttl_days or self.memory_window_days)
+        payload = {
+            "customer_id": str(customer_id),
+            "memory_type": memory_type,
+            "summary": summary,
+            "importance": importance,
+            "expires_at": expires_at.isoformat(),
+        }
+
+        def op() -> None:
+            (
+                self.client.table("user_memory")
+                .delete()
+                .eq("customer_id", str(customer_id))
+                .eq("memory_type", memory_type)
+                .execute()
+            )
             self.client.table("user_memory").insert(payload).execute()
 
         await to_thread.run_sync(op)
@@ -182,6 +213,18 @@ class SupabaseRepository:
                 .data
             )
             return rows[0] if rows else None
+
+        return await to_thread.run_sync(op)
+
+    async def get_food_references(self) -> list[dict[str, Any]]:
+        def op() -> list[dict[str, Any]]:
+            return (
+                self.client.table("food_reference_cache")
+                .select("*")
+                .eq("country_context", "Nigeria")
+                .execute()
+                .data
+            )
 
         return await to_thread.run_sync(op)
 
